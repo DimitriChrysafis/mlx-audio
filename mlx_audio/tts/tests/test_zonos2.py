@@ -234,6 +234,26 @@ class TestZonos2TextNorm(unittest.TestCase):
         # Abbreviated suffixes glued to the amount still work.
         self.assertEqual(normalizer.normalize("$5M", "en"), "five million dollars")
 
+    def test_scaled_one_amount_uses_plural_currency_unit(self):
+        normalizer = TTSTextNormalizer()
+        # The unit must agree with the *scaled total*, not the bare
+        # multiplier: "$1 million" is one million dollars (plural), even
+        # though the written multiplier is "1".
+        self.assertEqual(
+            normalizer.normalize("$1 million", "en"), "one million dollars"
+        )
+        self.assertEqual(normalizer.normalize("$1 k", "en"), "one thousand dollars")
+        self.assertEqual(normalizer.normalize("$1 bn", "en"), "one billion dollars")
+        self.assertEqual(
+            normalizer.normalize("$1 trillion", "en"), "one trillion dollars"
+        )
+        # Neighbours that must keep holding: a bare one dollar stays
+        # singular, and a non-one multiplier stays plural.
+        self.assertEqual(normalizer.normalize("$1", "en"), "one dollar")
+        self.assertEqual(
+            normalizer.normalize("$5 million", "en"), "five million dollars"
+        )
+
     def test_numeric_dates_ordinals_units_and_phone_numbers(self):
         normalizer = TTSTextNormalizer()
         self.assertEqual(
@@ -266,6 +286,36 @@ class TestZonos2TextNorm(unittest.TestCase):
         # With am/pm, the space before the suffix is still consumed.
         self.assertEqual(
             normalizer.normalize("3:30 pm today", "en"), "three thirty p m today"
+        )
+
+    def test_yearless_month_date_keeps_separator_before_next_word(self):
+        normalizer = TTSTextNormalizer()
+        # Without a year, trailing whitespace or a comma after the day must stay
+        # outside the match so the next word or number is not glued onto the day.
+        self.assertEqual(
+            normalizer.normalize("On May 5 we leave.", "en"),
+            "On may fifth we leave.",
+        )
+        self.assertEqual(
+            normalizer.normalize("May 5, and bring snacks.", "en"),
+            "may fifth, and bring snacks.",
+        )
+        self.assertEqual(
+            normalizer.normalize("May 5, 10 people came.", "en"),
+            "may fifth, ten people came.",
+        )
+        self.assertEqual(
+            normalizer.normalize("Jan 12th is Monday.", "en"),
+            "january twelfth is Monday.",
+        )
+        # Dates with a 4-digit year still consume the comma/space separator.
+        self.assertEqual(
+            normalizer.normalize("On Mar 3, 2026 we leave.", "en"),
+            "On march third twenty twenty six we leave.",
+        )
+        self.assertEqual(
+            normalizer.normalize("On Mar 3 2026 we leave.", "en"),
+            "On march third twenty twenty six we leave.",
         )
 
     def test_non_english_text_passes_through(self):

@@ -212,6 +212,34 @@ class Model(nn.Module):
     def model_type(self) -> str:
         return "qwen3_tts"
 
+    def validate_tts_request(
+        self, *, ref_audio=None, ref_text=None, voice=None, instruct=None, **kwargs
+    ) -> None:
+        """Check cloning options before loading reference audio or starting synthesis."""
+        if ref_audio is None and ref_text is None:
+            return
+        tts_model_type = getattr(self.config, "tts_model_type", "base")
+        if tts_model_type != "base":
+            raise ValueError(
+                f"Qwen3-TTS '{tts_model_type}' models do not support reference "
+                "voice cloning (ref_audio/ref_text). Use a Qwen3-TTS Base model "
+                "for voice cloning, or omit ref_audio and ref_text."
+            )
+        if ref_audio is None:
+            raise ValueError(
+                "Qwen3-TTS reference voice cloning requires 'ref_audio' "
+                "when 'ref_text' is provided."
+            )
+        if voice is not None:
+            raise ValueError(
+                "Qwen3-TTS reference voice cloning does not support 'voice'; "
+                "omit 'voice' when passing ref_audio/ref_text."
+            )
+        if instruct is not None:
+            raise ValueError(
+                "Qwen3-TTS reference voice cloning does not support 'instruct'."
+            )
+
     def supports_tts_batch(
         self,
         *,
@@ -308,6 +336,12 @@ class Model(nn.Module):
             "speaker_encoder",
         ]
         return not any(pattern in path for pattern in skip_patterns)
+
+    def model_load_quant_predicate(self, path: str, module) -> bool:
+        # When loading, rebuild every layer the checkpoint stores quantized
+        # (apply_quantization checks for its .scales), embeddings included, so
+        # exports that quantized the text / codec embeddings load too.
+        return not any(p in path for p in ("speech_tokenizer", "speaker_encoder"))
 
     def extract_speaker_embedding(
         self,
@@ -1211,11 +1245,10 @@ class Model(nn.Module):
         top_p = options["top_p"]
         repetition_penalty = options["repetition_penalty"]
 
-        # Load reference audio if provided (handles file paths and mx.array)
-        if ref_audio is not None:
-            ref_audio = load_audio(ref_audio, sample_rate=self.sample_rate)
-
         # Route to appropriate method based on model type
+        self.validate_tts_request(
+            ref_audio=ref_audio, ref_text=ref_text, voice=voice, instruct=instruct
+        )
         tts_model_type = getattr(self.config, "tts_model_type", "base")
 
         if tts_model_type == "voice_design":
@@ -1260,6 +1293,9 @@ class Model(nn.Module):
                 streaming_interval=streaming_interval,
             )
             return
+
+        if ref_audio is not None:
+            ref_audio = load_audio(ref_audio, sample_rate=self.sample_rate)
 
         # Base model generation
         if self.speech_tokenizer is None:
@@ -1679,6 +1715,13 @@ class Model(nn.Module):
         has_ref = ref_audio is not None or ref_text is not None
         if not has_ref:
             return None, None
+        tts_model_type = getattr(self.config, "tts_model_type", "base")
+        if tts_model_type != "base":
+            raise ValueError(
+                f"Qwen3-TTS '{tts_model_type}' models do not support reference "
+                "voice cloning (ref_audio/ref_text). Use a Qwen3-TTS Base model "
+                "for voice cloning, or omit ref_audio and ref_text."
+            )
         if ref_audio is None or ref_text is None:
             raise ValueError(
                 "Qwen3-TTS batch reference cloning requires both ref_audio and ref_text"

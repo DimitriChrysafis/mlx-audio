@@ -22,7 +22,7 @@ dependencies = [
     # Security floors for the shared HTTP and Hugging Face dependency stack.
     "anyio>=4.14.2",
     "certifi>=2026.10.18",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "fsspec>=2026.6.0",
     "huggingface_hub>=1.0",
     "jinja2>=3.1.6",
@@ -50,9 +50,17 @@ tts = [
     "pillow>=13.0.0",
 ]
 
+# Video-to-audio dependencies (video decoding and frame resizing)
+v2a = [
+    "av>=14.0.0",
+    "pillow>=13.0.0",
+]
+
 # Server dependencies
 server = [
     "fastapi>=0.95.0",
+    # FastAPI 0.165.1 passes positional arguments to get_logger that became keyword-only in 1.46.
+    "opentelemetry-api>=1.45.2,<1.46",
     "uvicorn[standard]>=0.22.0",
     "python-multipart>=0.0.31",
     # Provides the same webrtcvad import without depending on pkg_resources.
@@ -70,6 +78,7 @@ sts = [
 
 # Full installation (all features)
 all = [
+    "av>=14.0.0",
     "mistral-common[audio]",
     "pillow>=13.0.0",
     "zstandard>=0.23.0",
@@ -77,6 +86,7 @@ all = [
     "mlx-lm>=0.31.1",
 
     "fastapi>=0.95.0",
+    "opentelemetry-api>=1.45.2,<1.46",
     "python-multipart>=0.0.31",
     "uvicorn[standard]>=0.22.0",
 
@@ -99,6 +109,7 @@ dev = [
     "httpx2>=2.0.0,<3",
     "pytest>=9.0.3",
     "pytest-asyncio>=1.0.0",
+    "pytest-xdist>=3.8.0",
     "black>=26.10.1",
     "isort>=5.13.2",
     "pre-commit>=3.7.0",
@@ -119,6 +130,7 @@ docs = [
 "mlx_audio.stt.generate" = "mlx_audio.stt.generate:main"
 "mlx_audio.tts.generate" = "mlx_audio.tts.generate:main"
 "mlx_audio.music.generate" = "mlx_audio.music.generate:main"
+"mlx_audio.v2a.generate" = "mlx_audio.v2a.generate:main"
 "mlx_audio.server" = "mlx_audio.server:main"
 "mlx_audio.sts.generate" = "mlx_audio.sts.generate:main"
 "mlx_audio.sts.live" = "mlx_audio.sts.live:main"
@@ -139,6 +151,8 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["mlx_audio", "mlx_audio.*"]
+# The UI is package data. Skip npm dependencies during Python package discovery.
+exclude = ["mlx_audio.ui.node_modules", "mlx_audio.ui.node_modules.*"]
 
 [tool.setuptools.package-data]
 mlx_audio = [
@@ -147,8 +161,16 @@ mlx_audio = [
     "tts/*.css",
     "tts/**/*.json",
     "tts/static/**/*",
+    "ui/package.json",
+    "ui/components.json",
+    "ui/tsconfig.json",
+    "ui/*.config.mjs",
+    "ui/*.config.ts",
+    "ui/app/**/*",
+    "ui/components/**/*",
 ]
 "mlx_audio.sts.models.nemotron_reuse" = ["README.md"]
+"mlx_audio.v2a.models.hunyuanvideo_foley" = ["README.md"]
 
 [tool.black]
 line-length = 88

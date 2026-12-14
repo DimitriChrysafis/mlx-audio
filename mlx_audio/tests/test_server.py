@@ -145,6 +145,78 @@ def test_tts_speech(client, mock_model_provider):
         pytest.fail(f"Failed to read or validate MP3 content: {e}")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "model_type, options, expected_detail",
+    [
+        ("custom_voice", {"voice": "Vivian"}, "Use a Qwen3-TTS Base model"),
+        ("voice_design", {"instruct": "Warm narrator"}, "Use a Qwen3-TTS Base model"),
+        ("base", {"voice": "Vivian"}, "does not support 'voice'"),
+        ("base", {"instruct": "Warm narrator"}, "does not support 'instruct'"),
+        ("base", {"ref_audio": None}, "requires 'ref_audio'"),
+    ],
+)
+def test_tts_speech_rejects_invalid_qwen_clone_options(
+    client, mock_model_provider, tmp_path, stream, model_type, options, expected_detail
+):
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
+
+    model = Model.__new__(Model)
+    model.config = SimpleNamespace(tts_model_type=model_type)
+    model.generate_config = {}
+    model._sample_rate = 24000
+    mock_model_provider.load_model.return_value = model
+    reference = tmp_path / "reference.wav"
+    audio_write(reference, np.zeros(1600, dtype=np.int16), 16000)
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "qwen3_tts",
+            "input": "Hello",
+            "stream": stream,
+            "ref_audio": str(reference),
+            "ref_text": "Reference transcript",
+            **options,
+        },
+    )
+
+    assert response.status_code == 400
+    assert expected_detail in response.json()["detail"]
+
+
+def test_tts_speech_nonstream_bfloat16_audio(client, mock_model_provider):
+    """A model emitting MLX bfloat16 audio must survive the non-stream path.
+
+    np.concatenate cannot express bfloat16, so the endpoint casts chunks to
+    float32 before combining them (the same promotion write() performs).
+    """
+    sample_rate = 16000
+    t = np.arange(1600) / sample_rate
+    audio = mx.array(0.5 * np.sin(2 * np.pi * 440 * t), dtype=mx.bfloat16)
+
+    def generate(input_text: str, **kwargs):
+        yield MockAudioResult(audio, sample_rate)
+
+    mock_tts_model = MagicMock()
+    mock_tts_model.generate = MagicMock(side_effect=generate)
+    mock_model_provider.load_model = MagicMock(return_value=mock_tts_model)
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "test_tts_model",
+            "input": "Hello world",
+            "response_format": "wav",
+        },
+    )
+
+    assert response.status_code == 200
+    audio_data, rate = audio_read(io.BytesIO(response.content))
+    assert rate == sample_rate
+    assert np.abs(audio_data).max() > 0.1
+
+
 def test_tts_speech_releases_buffer_cache_after_request(
     client, mock_model_provider, monkeypatch
 ):
@@ -1655,6 +1727,27 @@ def _tts_inference_request(model, **fields):
     return request
 
 
+@pytest.mark.parametrize("preserve_path", [True, False])
+def test_serial_tts_reference_preprocessing(tmp_path, preserve_path):
+    from mlx_audio.server import TTSExecutionAdapter
+
+    path = str(tmp_path / "reference.wav")
+    audio_write(path, np.zeros(1600, dtype=np.int16), 16000)
+    model = SimpleNamespace(
+        generate=MagicMock(wraps=sync_mock_audio_stream_generator),
+        sample_rate=44100,
+        preserve_ref_audio_path=preserve_path,
+    )
+    request = _tts_inference_request(model, ref_audio=path, response_format="wav")
+    TTSExecutionAdapter().run_serial(request)
+    reference = model.generate.call_args.kwargs["ref_audio"]
+    if preserve_path:
+        assert reference == path
+    else:
+        assert isinstance(reference, mx.array)
+        assert reference.shape == (4410,)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_tts_speech_seed_repeats_audio(client, mock_model_provider, stream):
     def generate(input_text, **kwargs):
@@ -1892,6 +1985,29 @@ class _BatchTTSModel:
             yield result
 
 
+def test_tts_run_batch_joins_bfloat16_chunks():
+    from mlx_audio.server import TTSExecutionAdapter
+
+    def batch_generate(texts):
+        for level in (0.25, 0.5):
+            for idx in range(len(texts)):
+                audio = mx.full((8,), level if idx == 0 else -level, dtype=mx.bfloat16)
+                yield SimpleNamespace(audio=audio, sample_rate=16000, sequence_idx=idx)
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    TTSExecutionAdapter().run_batch(requests)
+
+    for request, sign in zip(requests, (1, -1)):
+        chunk = request.result_queue.get_nowait()
+        assert chunk.kind == "data"
+        np.testing.assert_array_equal(
+            np.frombuffer(chunk.payload, dtype=np.int16),
+            sign * np.repeat([8191, 16383], 8),
+        )
+        assert request.result_queue.get_nowait().kind == "done"
+
+
 def test_tts_run_batch_uses_generate_config():
     from mlx_audio.server import TTSExecutionAdapter
 
@@ -1936,6 +2052,35 @@ def test_tts_speech_max_tokens_defaults_to_the_model(
     assert response.status_code == 200
     _, kwargs = model.generate.call_args
     assert kwargs.get("max_tokens") == expected
+
+
+@pytest.mark.parametrize("sent, expected", [({}, None), ({"lang_code": "de"}, "de")])
+def test_tts_speech_forwards_lang_code_only_when_sent(
+    client, mock_model_provider, sent, expected
+):
+    model = _tts_model_with_config(None)
+    mock_model_provider.load_model = MagicMock(return_value=model)
+
+    payload = {"model": "other_tts", "input": "Hello", **sent}
+    response = client.post("/v1/audio/speech", json=payload)
+
+    assert response.status_code == 200
+    _, kwargs = model.generate.call_args
+    assert kwargs.get("lang_code") == expected
+    assert ("lang_code" in kwargs) == (expected is not None)
+
+
+def test_tts_continuous_batch_options_lang_code():
+    from mlx_audio.server import TTSExecutionAdapter
+    from mlx_audio.tts.continuous import TTSBatchOptions
+
+    adapter = TTSExecutionAdapter()
+    model = MagicMock()
+
+    omitted = adapter._build_batch_options(_tts_inference_request(model))
+    assert omitted.lang_code == TTSBatchOptions().lang_code
+    sent = adapter._build_batch_options(_tts_inference_request(model, lang_code="de"))
+    assert sent.lang_code == "de"
 
 
 def test_tts_continuous_batch_options_max_tokens():

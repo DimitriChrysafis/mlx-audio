@@ -502,13 +502,13 @@ if __name__ == "__main__":
 class TestAudioIOCAF:
     """Test reading Core Audio Format, the macOS native recording container."""
 
-    @pytest.fixture
-    def caf_file(self, tmp_path):
+    @pytest.fixture(scope="class")
+    def caf_file(self, tmp_path_factory):
         """Encode one second of 440 Hz mono audio into a CAF container."""
         samplerate = 16000
         t = np.linspace(0, 1.0, samplerate, endpoint=False)
         pcm = (np.sin(2 * np.pi * 440 * t) * 0.5 * 32767).astype(np.int16)
-        path = tmp_path / "recording.caf"
+        path = tmp_path_factory.mktemp("caf") / "recording.caf"
         subprocess.run(
             [
                 "ffmpeg",
@@ -593,10 +593,10 @@ def _dominant_frequency(samples, rate):
 class TestAudioIOMultiTrack:
     """ffmpeg uses the metadata of the first track it can decode samples from."""
 
-    @pytest.fixture
-    def two_track_mp4(self, tmp_path):
+    @pytest.fixture(scope="class")
+    def two_track_mp4(self, tmp_path_factory):
         """Track a:0 is 400 Hz at 16 kHz mono; a:1, the default, is 800 Hz stereo."""
-        path = tmp_path / "two_tracks.mp4"
+        path = tmp_path_factory.mktemp("multi-track") / "two_tracks.mp4"
         subprocess.run(
             [
                 "ffmpeg",
@@ -811,6 +811,7 @@ class TestAudioIOFormatDetection:
             data, read_rate = read(source, dtype="int16")
             assert read_rate == rate
             np.testing.assert_array_equal(data, expected)
+        return expected
 
     def test_wav(self, tmp_path):
         path = tmp_path / "clip.wav"
@@ -901,10 +902,9 @@ class TestAudioIOFormatDetection:
         tagged = tmp_path / f"tagged{plain.suffix}"
         tagged.write_bytes(self._id3_tag(300) + self._id3_tag(120) + plain.read_bytes())
 
-        np.testing.assert_array_equal(
-            read(tagged, dtype="int16")[0], read(plain, dtype="int16")[0]
-        )
-        self._assert_detected(tagged, ".wav", tmp_path)
+        tagged_audio = self._assert_detected(tagged, ".wav", tmp_path)
+        plain_audio, _ = read(plain, dtype="int16")
+        np.testing.assert_array_equal(tagged_audio, plain_audio)
 
     @pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg not installed")
     def test_padding_after_id3_tag(self, tmp_path):
@@ -913,10 +913,9 @@ class TestAudioIOFormatDetection:
         tagged = tmp_path / "tagged.aac"
         tagged.write_bytes(self._id3_tag(64) + bytes(417) + plain.read_bytes())
 
-        np.testing.assert_array_equal(
-            read(tagged, dtype="int16")[0], read(plain, dtype="int16")[0]
-        )
-        self._assert_detected(tagged, ".wav", tmp_path)
+        tagged_audio = self._assert_detected(tagged, ".wav", tmp_path)
+        plain_audio, _ = read(plain, dtype="int16")
+        np.testing.assert_array_equal(tagged_audio, plain_audio)
 
     def test_extension_names_the_format_after_id3_tag(self, tmp_path, monkeypatch):
         """Unknown bytes after the tag: an .ogg file goes to ffmpeg, not to MP3."""
@@ -1157,4 +1156,57 @@ class TestAudioIODuration:
         assert stt_load_audio(str(wav_path), sr=16000, duration=0.5).shape == (8000,)
         assert load_audio(str(wav_path), sample_rate=16000, duration=0.5).shape == (
             8000,
+        )
+
+
+class TestAudioIOWriteDtypes:
+    """write() must convert every audio dtype, not only float32/float64."""
+
+    def test_write_float16_scales_like_float32(self, tmp_path):
+        """float16 samples in [-1, 1] were truncated to int16 zeros (silence)."""
+        data = np.array([0.5, -0.5, 0.25, -0.25, 1.0, -1.0], dtype=np.float16)
+        path = tmp_path / "f16.wav"
+        write(path, data, 16000, format="wav")
+
+        actual, rate = read(path, dtype="int16")
+        assert rate == 16000
+        expected = (np.clip(data.astype(np.float64), -1.0, 1.0) * 32767).astype(
+            np.int16
+        )
+        np.testing.assert_array_equal(actual, expected)
+        assert np.any(actual != 0), "float16 input was written as silence"
+
+    def test_write_int32_full_scale(self, tmp_path):
+        """int32 PCM is full-scale: shift into int16 instead of wrapping."""
+        data = np.array(
+            [0x40000000, -0x40000000, 0x7FFFFFFF, -0x80000000], dtype=np.int32
+        )
+        path = tmp_path / "i32.wav"
+        write(path, data, 16000, format="wav")
+
+        actual, _ = read(path, dtype="int16")
+        np.testing.assert_array_equal(
+            actual, np.array([16384, -16384, 32767, -32768], dtype=np.int16)
+        )
+
+    @pytest.mark.parametrize(
+        "samples",
+        [[16384, 0, -16384, -32768], [(16384, -16384), (32767, -32768)]],
+    )
+    def test_write_python_integer_samples(self, samples):
+        buffer = io.BytesIO()
+        write(buffer, samples, 16000, format="pcm")
+        assert buffer.getvalue() == np.asarray(samples, dtype=np.int16).tobytes()
+
+    def test_write_mlx_bfloat16(self, tmp_path):
+        """MLX bfloat16 has no NumPy dtype; write must not raise."""
+        import mlx.core as mx
+
+        data = mx.array([0.5, -0.5, 0.25, -0.25], dtype=mx.bfloat16)
+        path = tmp_path / "bf16.wav"
+        write(path, data, 16000, format="wav")
+
+        actual, _ = read(path, dtype="int16")
+        np.testing.assert_array_equal(
+            actual, np.array([16383, -16383, 8191, -8191], dtype=np.int16)
         )

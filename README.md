@@ -3,7 +3,7 @@
 [![Every voice task, one engine. Runs locally on your Mac. Install with pip install -U mlx-audio or try it in Nativ.](https://raw.githubusercontent.com/Blaizzy/mlx-audio/70f6291ee79fcfe1a3cbfdde2ea6170bfa91339d/docs/assets/mlx-audio-banner.png)](https://runnativ.ai/)
 
 <p align="center">
-  <strong>Run audio models on Apple Silicon.</strong> Text-to-speech, speech-to-text, speech-to-speech, and music generation. Built on MLX.
+  <strong>Run audio models on Apple Silicon.</strong> Text-to-speech, speech-to-text, speech-to-speech, music generation, and video-to-audio. Built on MLX.
 </p>
 
 <p align="center">
@@ -49,7 +49,7 @@
 ## Features
 
 - Fast inference optimized for Apple Silicon (M series chips)
-- Multiple model architectures for TTS, STT, STS, and music generation
+- Multiple model architectures for TTS, STT, STS, music generation, and video-to-audio
 - Multilingual support across models
 - Voice customization and cloning capabilities
 - Adjustable speech speed control
@@ -75,6 +75,8 @@ Latest code from github:
 ```bash
 uv tool install --force git+https://github.com/Blaizzy/mlx-audio.git --prerelease=allow
 ```
+
+See [Manage downloaded models](docs/getting-started/installation.md#manage-downloaded-models) to find, list, or remove cached models.
 
 ### For development or web interface:
 
@@ -174,6 +176,7 @@ for result in model.generate(
 | Model | Description | Languages | Repo |
 |-------|-------------|-----------|------|
 | **Whisper** | OpenAI's robust STT model | 99+ languages | [mlx-community/whisper-large-v3-turbo-asr-fp16](https://huggingface.co/mlx-community/whisper-large-v3-turbo-asr-fp16) |
+| **Cohere Transcribe 2 / Nano** | Verbatim or clean transcription with automatic language selection and word timestamps | 14 languages | [2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) · [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) · [README](mlx_audio/stt/models/cohere_asr_v2/README.md) |
 | **SOV-Transcribe-1** | Salesforce's Whisper + Gemma 4 MoE with transcription instructions and contextual vocabulary | EN, FR, DE, ES, IT, PT, NL | [4-bit](https://huggingface.co/nativ-community/SOV-Transcribe-1-4bit) · [8-bit](https://huggingface.co/nativ-community/SOV-Transcribe-1-8bit) · [README](mlx_audio/stt/models/sovereignai_transcribe/README.md) |
 | **Distil-Whisper** | Distilled fast Whisper variants | EN | [distil-whisper/distil-large-v3](https://huggingface.co/distil-whisper/distil-large-v3) |
 | **Qwen3-ASR** | Alibaba's multilingual ASR | ZH, EN, JA, KO, + more | [mlx-community/Qwen3-ASR-1.7B-8bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit) |
@@ -219,6 +222,7 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 | **SAM-Audio** | Text-guided source separation | Extract specific sounds | [mlx-community/sam-audio-large](https://huggingface.co/mlx-community/sam-audio-large) |
 | [**DialogueSidon**](mlx_audio/sts/models/dialogue_sidon/README.md) | Two-speaker separation and restoration | Separate dialogue into speaker tracks | [mlx-community/DialogueSidon](https://huggingface.co/mlx-community/DialogueSidon) (FP32), [mlx-community/DialogueSidon-bf16](https://huggingface.co/mlx-community/DialogueSidon-bf16) (BF16) |
 | [**FastDialogueSidon**](mlx_audio/sts/models/fast_dialogue_sidon/README.md) | One-step two-speaker separation and restoration | Separate dialogue into speaker tracks | [higurashi-ai/FastDialogueSidon](https://huggingface.co/higurashi-ai/FastDialogueSidon) |
+| [**MT-Sidon**](mlx_audio/sts/models/mt_sidon/README.md) | Speaker-guided dialogue separation and restoration | One 24 kHz track per detected speaker | [sarulab-speech/MT-Sidon](https://huggingface.co/sarulab-speech/MT-Sidon) |
 | **Liquid2.5-Audio*** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Speech interactions | [mlx-community/LFM2.5-Audio-1.5B-8bit](https://huggingface.co/mlx-community/LFM2.5-Audio-1.5B-8bit) |
 | **LFM3-Audio** | Speech-to-Speech, Text-to-Speech and Speech-to-Text | Multilingual speech and audio questions | [LiquidAI/LFM3-Audio-2B-MLX-8bit](https://huggingface.co/LiquidAI/LFM3-Audio-2B-MLX-8bit) |
 | [**Haru-4B**](mlx_audio/sts/models/haru/README.md) | Full-duplex Speech-to-Speech | Streaming dialogue with character and voice conditioning | [higurashi-ai/Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) |
@@ -235,6 +239,12 @@ See the model READMEs for API details, streaming examples, and conversion steps.
 |-------|-------------|-----------|------|
 | **MiniMax Music 3** | Hierarchical AR + flow-matching song generation with lyrics and 44.1 kHz stereo output | Multilingual lyrics | [BF16](https://huggingface.co/mlx-community/MiniMax-Music3-bf16), [8-bit](https://huggingface.co/mlx-community/MiniMax-Music3-8bit), [6-bit](https://huggingface.co/mlx-community/MiniMax-Music3-6bit), [4-bit](https://huggingface.co/mlx-community/MiniMax-Music3-4bit), [MXFP8](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp8), [MXFP4](https://huggingface.co/mlx-community/MiniMax-Music3-mxfp4), [NVFP4](https://huggingface.co/mlx-community/MiniMax-Music3-nvfp4), [guide](mlx_audio/music/models/minimax_music3/README.md) |
 | **Stable Audio 3** | Text to sound effects or music, 44.1 kHz stereo, up to 380 seconds | EN | [small-sfx](https://huggingface.co/mlx-community/stable-audio-3-small-sfx), [small-music](https://huggingface.co/mlx-community/stable-audio-3-small-music), [medium](https://huggingface.co/mlx-community/stable-audio-3-medium) |
+
+### Video-to-Audio
+
+| Model | Description | Input | Repo |
+|-------|-------------|-------|------|
+| **HunyuanVideo-Foley** | Tencent's XXL foley model: sound effects in sync with a video, 48 kHz, any length | Video + optional prompt | [mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit](https://huggingface.co/mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit), [guide](mlx_audio/v2a/models/hunyuanvideo_foley/README.md) |
 
 ## Model Examples
 

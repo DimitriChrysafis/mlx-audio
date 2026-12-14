@@ -144,11 +144,14 @@ _ISO_DATE_RE = re.compile(r"\b(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2}
 _SLASH_DATE_RE = re.compile(
     r"\b(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{2,4})\b"
 )
+# The comma/whitespace separator before a year is only consumed when a 4-digit
+# year follows, so a yearless date ("May 5 we leave", "May 5, and ...") keeps
+# its trailing punctuation and space intact.
 _MONTH_DATE_RE = re.compile(
     r"\b(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
     r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
     r"nov(?:ember)?|dec(?:ember)?)\.?\s+"
-    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,\s*|\s+)?(?P<year>\d{4})?\b",
+    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:(?:,\s*|\s+)(?P<year>\d{4}))?\b",
     re.IGNORECASE,
 )
 # The whitespace before am/pm is only consumed when am/pm follows, so a bare time
@@ -345,7 +348,17 @@ def _replace_money(match: re.Match[str]) -> str:
     major_singular, major_plural, minor_singular, minor_plural = _CURRENCIES[symbol]
     if quantity:
         quantity_word = _QUANTITIES[quantity.lower()]
-        major = major_singular if _numeric_is_one(amount) else major_plural
+        scale = {
+            "thousand": 1_000,
+            "million": 1_000_000,
+            "billion": 1_000_000_000,
+            "trillion": 1_000_000_000_000,
+        }[quantity_word]
+        try:
+            total = float(amount) * scale
+        except ValueError:
+            total = scale
+        major = major_singular if total == 1.0 else major_plural
         return f"{_number_to_words(amount)} {quantity_word} {major}"
 
     if "." in amount:
