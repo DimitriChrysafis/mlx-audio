@@ -1,11 +1,9 @@
 name: PR contributor reminder
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
   workflow_run:
     workflows: [Tests and Checks]
-    types: [completed]
+    types: [requested, completed]
 
 permissions:
   contents: read
@@ -20,25 +18,73 @@ env:
 jobs:
   signed-commit-reminder:
     name: Check commit signatures
-    if: github.event_name == 'pull_request_target'
+    if: github.event.workflow_run.event == 'pull_request' && github.event.action == 'requested'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - name: Update signed-commit reminder
+      - &resolve_pr
+        name: Find the current pull request
+        id: resolve
         uses: actions/github-script@v7
         with:
           script: |
+            const { owner, repo } = context.repo;
+            const run = context.payload.workflow_run;
+            const headOwner = run.head_repository?.owner?.login;
+            if (!headOwner || !run.head_branch) {
+              core.info("The workflow run's head repository or branch is unavailable.");
+              return;
+            }
+
+            // Fork runs can omit pull_requests. Match the open PR targeting main
+            // (the only base in tests.yml) and ignore runs for older revisions.
+            const candidates = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              base: "main",
+              head: `${headOwner}:${run.head_branch}`,
+              per_page: 100,
+            });
+            const pullRequest = candidates.find(
+              (pr) =>
+                pr.head.repo?.id === run.head_repository.id &&
+                pr.head.ref === run.head_branch &&
+                pr.head.sha === run.head_sha &&
+                (!run.pull_requests?.length ||
+                  run.pull_requests.some((linked) => linked.number === pr.number))
+            );
+            if (!pullRequest) {
+              core.info("No open pull request matches this workflow run.");
+              return;
+            }
+
             const excludedUsers = new Set(
               process.env.PR_REMINDER_EXCLUDED_USERS
                 .split("\n")
                 .map((username) => username.trim().toLowerCase())
                 .filter(Boolean)
             );
-            const author = context.payload.pull_request.user.login;
+            core.setOutput("pr", {
+              number: pullRequest.number,
+              author: pullRequest.user.login,
+              excluded: excludedUsers.has(pullRequest.user.login.toLowerCase()),
+              html_url: pullRequest.html_url,
+              base: { ref: pullRequest.base.ref, sha: pullRequest.base.sha },
+            });
+
+      - name: Update signed-commit reminder
+        if: steps.resolve.outputs.pr != ''
+        env:
+          PR: ${{ steps.resolve.outputs.pr }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pullRequest = JSON.parse(process.env.PR);
             const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
+            const issue_number = pullRequest.number;
             const marker = "<!-- mlx-audio-unverified-commits -->";
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
@@ -59,8 +105,8 @@ jobs:
               });
             }
 
-            if (excludedUsers.has(author.toLowerCase())) {
-              core.info(`Skipping reminder for excluded user @${author}.`);
+            if (pullRequest.excluded) {
+              core.info(`Skipping reminder for excluded user @${pullRequest.author}.`);
               await removeExistingReminder();
               return;
             }
@@ -85,7 +131,7 @@ jobs:
             const body = `${marker}
             ⚠️ GitHub does not mark **${unverified.length} ${commitWord}** in this PR as **Verified**.
 
-            Please sign every commit, then update the PR. You can review the commits on the [commits tab](${context.payload.pull_request.html_url}/commits) and follow [GitHub's commit-signing guide](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits) if needed.`;
+            Please sign every commit, then update the PR. You can review the commits on the [commits tab](${pullRequest.html_url}/commits) and follow [GitHub's commit-signing guide](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits) if needed.`;
 
             if (existing && existing.body !== body) {
               await github.rest.issues.updateComment({
@@ -105,71 +151,25 @@ jobs:
 
   ci-failure-reminders:
     name: Check pre-commit and test results
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
+    if: github.event.workflow_run.event == 'pull_request' && github.event.action == 'completed'
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
       pull-requests: write
     steps:
+      - *resolve_pr
       - name: Update CI failure reminders
+        if: steps.resolve.outputs.pr != ''
+        env:
+          PR: ${{ steps.resolve.outputs.pr }}
         uses: actions/github-script@v7
         with:
           script: |
-            const excludedUsers = new Set(
-              process.env.PR_REMINDER_EXCLUDED_USERS
-                .split("\n")
-                .map((username) => username.trim().toLowerCase())
-                .filter(Boolean)
-            );
             const { owner, repo } = context.repo;
             const run = context.payload.workflow_run;
-            let pullRequestSummary = run.pull_requests?.find(
-              (pullRequest) =>
-                pullRequest.base?.repo?.full_name === `${owner}/${repo}` &&
-                pullRequest.head?.sha === run.head_sha
-            );
-
-            if (!pullRequestSummary) {
-              const headOwner = run.head_repository?.owner?.login;
-              if (!headOwner) {
-                core.info("The workflow run's head repository is unavailable.");
-                return;
-              }
-
-              const candidatePullRequests = await github.paginate(
-                github.rest.pulls.list,
-                {
-                  owner,
-                  repo,
-                  state: "all",
-                  head: `${headOwner}:${run.head_branch}`,
-                  per_page: 100,
-                }
-              );
-              pullRequestSummary = candidatePullRequests.find(
-                (pullRequest) =>
-                  pullRequest.base.repo.full_name === `${owner}/${repo}` &&
-                  pullRequest.head.sha === run.head_sha
-              );
-            }
-
-            if (!pullRequestSummary) {
-              core.info("This workflow run is not associated with a pull request.");
-              return;
-            }
-
-            const issue_number = pullRequestSummary.number;
-            const { data: pullRequest } = await github.rest.pulls.get({
-              owner,
-              repo,
-              pull_number: issue_number,
-            });
-
-            if (pullRequest.head.sha !== run.head_sha) {
-              core.info("Ignoring a completed workflow run for an outdated PR revision.");
-              return;
-            }
+            const pullRequest = JSON.parse(process.env.PR);
+            const issue_number = pullRequest.number;
 
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
@@ -226,9 +226,8 @@ jobs:
 
             const preCommitMarker = "<!-- mlx-audio-pre-commit-failure -->";
             const testMarker = "<!-- mlx-audio-test-failure -->";
-            const author = pullRequest.user.login;
-            if (excludedUsers.has(author.toLowerCase())) {
-              core.info(`Skipping reminder for excluded user @${author}.`);
+            if (pullRequest.excluded) {
+              core.info(`Skipping reminder for excluded user @${pullRequest.author}.`);
               await removeReminder(preCommitMarker);
               await removeReminder(testMarker);
               return;
@@ -245,16 +244,33 @@ jobs:
               }
             );
             const styleJob = jobs.find((job) => job.name === "style");
-            const testJobs = jobs.filter(
-              (job) =>
+            // Baseline runs and open PRs can still use the previous matrix.
+            function isTestJob(job) {
+              return (
+                job.name === "tests" ||
                 job.name === "core" ||
                 job.name === "parity" ||
                 job.name.startsWith("modular (") ||
                 job.name.startsWith("tests (")
-            );
-            const failingTestJobs = testJobs.filter(
-              (job) => job.conclusion === "failure"
-            );
+              );
+            }
+            function failedChecks(testJobs) {
+              const names = new Set();
+              for (const job of testJobs) {
+                if (job.conclusion !== "failure") continue;
+                const failures = job.steps?.filter(
+                  (step) => step.conclusion === "failure"
+                );
+                if (failures?.length) {
+                  for (const step of failures) names.add(step.name);
+                } else {
+                  names.add(job.name);
+                }
+              }
+              return names;
+            }
+            const testJobs = jobs.filter(isTestJob);
+            const failingNames = [...failedChecks(testJobs)];
             const testsSettled =
               testJobs.length > 0 &&
               testJobs.every((job) =>
@@ -309,35 +325,32 @@ jobs:
               );
               return {
                 url: baselineRun.html_url,
-                conclusions: new Map(
-                  baselineJobs.map((job) => [job.name, job.conclusion])
-                ),
+                failures: failedChecks(baselineJobs.filter(isTestJob)),
               };
             }
 
             let testBody;
-            if (failingTestJobs.length > 0) {
+            if (failingNames.length > 0) {
               const baseline = await getMainTestBaseline();
-              const failingNames = failingTestJobs.map((job) => job.name);
               const failingList = failingNames
                 .map((name) => `- \`${name}\``)
                 .join("\n");
 
               if (!baseline) {
                 testBody = `${testMarker}
-            ⚠️ These **MLX-Audio test jobs failed** in [CI](${run.html_url}):
+            ⚠️ These **MLX-Audio test checks failed** in [CI](${run.html_url}):
 
             ${failingList}
 
             The bot could not compare them with the current \`main\` baseline. Review the job output to determine whether the failures are related to this PR.`;
               } else {
                 const prOnlyFailures = failingNames.filter(
-                  (name) => baseline.conclusions.get(name) !== "failure"
+                  (name) => !baseline.failures.has(name)
                 );
 
                 if (prOnlyFailures.length === 0) {
                   testBody = `${testMarker}
-            ⚠️ These **MLX-Audio test jobs failed** in [this PR's CI run](${run.html_url}), but the same jobs also fail on [the current \`main\` baseline](${baseline.url}):
+            ⚠️ These **MLX-Audio test checks failed** in both [this PR's CI run](${run.html_url}) and [the current \`main\` baseline](${baseline.url}):
 
             ${failingList}
 
@@ -347,7 +360,7 @@ jobs:
                     .map((name) => `- \`${name}\``)
                     .join("\n");
                   testBody = `${testMarker}
-            ⚠️ These **MLX-Audio test jobs fail only on this PR** while [the current \`main\` baseline](${baseline.url}) passes them:
+            ⚠️ These **MLX-Audio test checks failed on this PR** and have no matching failure on [the current \`main\` baseline](${baseline.url}):
 
             ${prOnlyList}
 
@@ -359,7 +372,7 @@ jobs:
             await updateFailureReminder({
               marker: testMarker,
               body: testBody,
-              failed: failingTestJobs.length > 0,
+              failed: failingNames.length > 0,
               settled: testsSettled,
               label: "MLX-Audio tests",
             });

@@ -44,6 +44,9 @@ PINYIN_PATTERN = r"(?<![a-z])((?:[bpmfdtnlgkhjqxzcsryw]|[zcs]h)?(?:[aeiouüv]|[a
 NAME_PATTERN = r"[\u4e00-\u9fff]+(?:[-·—][\u4e00-\u9fff]+){1,2}"
 CONTRACTION_PATTERN = r"(what|where|who|which|how|t?here|it|s?he|that|this)'s"
 EMAIL_PATTERN = r"^[a-zA-Z0-9]+@[a-zA-Z0-9]+\.[a-zA-Z]+$"
+# A comma belongs to a number only in a complete thousands group.
+ENGLISH_INTEGER_PATTERN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?!\d)"
+SCALE_SUFFIXES = {"k": "thousand", "m": "million", "b": "billion", "bn": "billion"}
 
 
 def is_email(text: str) -> bool:
@@ -152,7 +155,15 @@ def number_to_words(n: int):
         "eighty",
         "ninety",
     ]
-    thousands = ["", "thousand", "million", "billion", "trillion"]
+    thousands = [
+        "",
+        "thousand",
+        "million",
+        "billion",
+        "trillion",
+        "quadrillion",
+        "quintillion",
+    ]
 
     def convert_hundreds(num):
         if num == 0:
@@ -173,6 +184,8 @@ def number_to_words(n: int):
     def convert_number(num: int):
         if num == 0:
             return "zero"
+        if num >= 10**21:
+            return " ".join("zero" if d == "0" else ones[int(d)] for d in str(num))
 
         groups = []
         group_idx = 0
@@ -229,6 +242,33 @@ def normalize_english(text: str) -> str:
     text = expand_contractions(text)
 
     try:
+        # Supply the missing zero in .25 and $.25 before reading either form.
+        text = re.sub(r"(?<![\w.])\.(?=\d+\b(?!\.\d))", "0.", text)
+
+        def read_decimal(whole, fraction):
+            words = number_to_words(int(extract_all_digits(whole)))
+            if fraction:
+                digits = " ".join(number_to_words(int(d)) for d in fraction)
+                words += f" point {digits}"
+            return words
+
+        # "$1.5 billion" is 1.5 billion dollars, not $1.50 followed by "billion".
+        def process_scaled_currency(match):
+            whole, fraction, scale, suffix, unit = match.groups()
+            scale = (scale or SCALE_SUFFIXES[suffix.lower()]).lower()
+            amount = f"{read_decimal(whole, fraction)} {scale}"
+            # Keep a unit the text already spells ("a $3 million-dollar home").
+            return f"{amount}{unit.lower()}" if unit else f"{amount} dollars"
+
+        text = re.sub(
+            rf"\$\s*({ENGLISH_INTEGER_PATTERN})(?:\.(\d+))?"
+            r"(?:(?:\s+|-)(thousand|million|billion|trillion)\b|(k|m|bn?)\b)"
+            r"((?:\s+|-)dollars?\b)?",
+            process_scaled_currency,
+            text,
+            flags=re.IGNORECASE,
+        )
+
         # currently dollar only
         def process_currency(match):
             dollars = int(extract_all_digits(match.group(1)))
@@ -244,10 +284,22 @@ def normalize_english(text: str) -> str:
                 )
             return " ".join(words)
 
-        # Commas belong to the amount only when followed by more digits.
         # The cents follow a decimal point; a period with no digits after it
         # ends the sentence.
-        text = re.sub(r"\$\s*(\d+(?:,\d+)*)(?:\.(\d+))?", process_currency, text)
+        text = re.sub(
+            rf"\$\s*({ENGLISH_INTEGER_PATTERN})(?:\.(\d+))?", process_currency, text
+        )
+
+        def process_decimal(match):
+            return read_decimal(match.group(1), match.group(2))
+
+        # A single decimal point only: dotted runs such as versions, IP
+        # addresses and dates keep their existing reading.
+        text = re.sub(
+            rf"(?<!\d\.)\b({ENGLISH_INTEGER_PATTERN})\.(\d+)\b(?!\.\d)",
+            process_decimal,
+            text,
+        )
 
         def process_digits(match):
             parts = match.group(0).split()
@@ -263,7 +315,7 @@ def normalize_english(text: str) -> str:
                 return number_to_words(int(digits))
             return match.group(0)
 
-        text = re.sub(r"\b\d+(?:,\d+)*\b", process_number, text)
+        text = re.sub(rf"\b{ENGLISH_INTEGER_PATTERN}\b", process_number, text)
 
         result = re.sub(r"\s+", " ", text).strip()
     except Exception:

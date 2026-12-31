@@ -33,6 +33,13 @@ def _prefer(candidate: tuple[int, int, int, int], best: tuple[int, int, int, int
     )
 
 
+def _rate(edits: int, reference_tokens: int) -> float:
+    """Edits per reference word, or 1.0 for any edits when there are none."""
+    if reference_tokens == 0:
+        return 0.0 if edits == 0 else 1.0
+    return edits / reference_tokens
+
+
 def compute_wer(
     reference: str | Iterable[str], hypothesis: str | Iterable[str]
 ) -> WERResult:
@@ -47,51 +54,52 @@ def compute_wer(
 
     n = len(ref_tokens)
     m = len(hyp_tokens)
-    dp: list[list[tuple[int, int, int, int]]] = [
-        [(0, 0, 0, 0) for _ in range(m + 1)] for _ in range(n + 1)
-    ]
 
-    for i in range(1, n + 1):
-        cost, subs, dels, ins = dp[i - 1][0]
-        dp[i][0] = (cost + 1, subs, dels + 1, ins)
+    # Matching ends contribute no edits. Skip the quadratic work on those
+    # spans, especially when scoring a long transcript character by character.
+    shared = min(n, m)
+    start = end = 0
+    while start < shared and ref_tokens[start] == hyp_tokens[start]:
+        start += 1
+    while end < shared - start and ref_tokens[n - end - 1] == hyp_tokens[m - end - 1]:
+        end += 1
+    if start or end:
+        ref_tokens = ref_tokens[start : n - end]
+        hyp_tokens = hyp_tokens[start : m - end]
 
-    for j in range(1, m + 1):
-        cost, subs, dels, ins = dp[0][j - 1]
-        dp[0][j] = (cost + 1, subs, dels, ins + 1)
+    # Each cell carries its edit counts, so the final score needs no traceback.
+    previous = [(j, 0, 0, j) for j in range(len(hyp_tokens) + 1)]
 
-    for i in range(1, n + 1):
-        for j in range(1, m + 1):
-            if ref_tokens[i - 1] == hyp_tokens[j - 1]:
-                best = dp[i - 1][j - 1]
+    for i, ref_token in enumerate(ref_tokens, start=1):
+        current = [(i, 0, i, 0)]
+        for j, hyp_token in enumerate(hyp_tokens, start=1):
+            if ref_token == hyp_token:
+                best = previous[j - 1]
             else:
-                cost, subs, dels, ins = dp[i - 1][j - 1]
+                cost, subs, dels, ins = previous[j - 1]
                 best = (cost + 1, subs + 1, dels, ins)
 
-            cost, subs, dels, ins = dp[i - 1][j]
+            cost, subs, dels, ins = previous[j]
             deletion = (cost + 1, subs, dels + 1, ins)
             if _prefer(deletion, best):
                 best = deletion
 
-            cost, subs, dels, ins = dp[i][j - 1]
+            cost, subs, dels, ins = current[j - 1]
             insertion = (cost + 1, subs, dels, ins + 1)
             if _prefer(insertion, best):
                 best = insertion
 
-            dp[i][j] = best
+            current.append(best)
+        previous = current
 
-    edits, substitutions, deletions, insertions = dp[n][m]
-    if n == 0:
-        wer = 0.0 if edits == 0 else 1.0
-    else:
-        wer = edits / n
-
+    edits, substitutions, deletions, insertions = previous[-1]
     return WERResult(
         substitutions=substitutions,
         deletions=deletions,
         insertions=insertions,
         reference_tokens=n,
         hypothesis_tokens=m,
-        wer=wer,
+        wer=_rate(edits, n),
     )
 
 
@@ -102,15 +110,14 @@ def aggregate_wer(results: Iterable[WERResult]) -> dict:
     total_dels = sum(result.deletions for result in results)
     total_ins = sum(result.insertions for result in results)
     total_edits = total_subs + total_dels + total_ins
-    wer_micro = total_edits / total_ref if total_ref else 0.0
     wer_macro = sum(result.wer for result in results) / len(results) if results else 0.0
 
     return {
-        "wer_micro": wer_micro,
+        "wer_micro": _rate(total_edits, total_ref),
         "wer_macro": wer_macro,
-        "substitution_rate": total_subs / total_ref if total_ref else 0.0,
-        "deletion_rate": total_dels / total_ref if total_ref else 0.0,
-        "insertion_rate": total_ins / total_ref if total_ref else 0.0,
+        "substitution_rate": _rate(total_subs, total_ref),
+        "deletion_rate": _rate(total_dels, total_ref),
+        "insertion_rate": _rate(total_ins, total_ref),
         "total_reference_tokens": total_ref,
         "total_hypothesis_tokens": sum(result.hypothesis_tokens for result in results),
         "total_substitutions": total_subs,

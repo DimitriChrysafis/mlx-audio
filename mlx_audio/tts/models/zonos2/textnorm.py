@@ -144,11 +144,14 @@ _ISO_DATE_RE = re.compile(r"\b(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2}
 _SLASH_DATE_RE = re.compile(
     r"\b(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{2,4})\b"
 )
+# The comma/whitespace separator before a year is only consumed when a 4-digit
+# year follows, so a yearless date ("May 5 we leave", "May 5, and ...") keeps
+# its trailing punctuation and space intact.
 _MONTH_DATE_RE = re.compile(
     r"\b(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
     r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
     r"nov(?:ember)?|dec(?:ember)?)\.?\s+"
-    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,\s*|\s+)?(?P<year>\d{4})?\b",
+    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:(?:,\s*|\s+)(?P<year>\d{4}))?\b",
     re.IGNORECASE,
 )
 # The whitespace before am/pm is only consumed when am/pm follows, so a bare time
@@ -165,6 +168,17 @@ _PERCENT_RE = re.compile(rf"(?<!\w)(?P<number>{_NUMBER_PATTERN})\s*%")
 _UNIT_RE = re.compile(
     rf"(?<!\w)(?P<number>{_NUMBER_PATTERN})\s*(?P<unit>{_UNIT_PATTERN})\b",
     re.IGNORECASE,
+)
+# After a space, "in" is the preposition when another word follows ("1 in 5", "2 in
+# stock"), except before a word that fits a size ("6 in wide", "2 in of snow").
+_PREPOSITION_IN_RE = re.compile(
+    r"[ \t]+(?!(?:above|and|apart|below|by|deep|diameter|from|high|long|of|or|per|"
+    r"screens?|tall|thick|to|wide|x|in[ \t]+(?:depth|diameter|height|length|width))\b)\w",
+    re.IGNORECASE,
+)
+# The last "in" in "4 in by 6 in photos" or "5 ft 10 in" is still a unit.
+_INCH_PREFIX_RE = re.compile(
+    r"\d[ \t]*(?:ft|in[ \t]*(?:[x×]|by))[ \t]*(?=\d)", re.IGNORECASE
 )
 _FRACTION_RE = re.compile(r"(?<!\w)(?P<numerator>\d+)/(?P<denominator>\d+)(?!\w)")
 _ORDINAL_RE = re.compile(
@@ -381,9 +395,20 @@ def _replace_percent(match: re.Match[str]) -> str:
     return f"{_number_to_words(match.group('number'))} percent"
 
 
-def _replace_unit(match: re.Match[str]) -> str:
+def _replace_unit(match: re.Match[str], inch_starts: set[int]) -> str:
     number = match.group("number")
     unit = match.group("unit").lower()
+    # Uppercase "G" is not the gram symbol ("5G network").
+    if match.group("unit") == "G":
+        return match.group(0)
+    if (
+        unit == "in"
+        and match.string[match.start("unit") - 1].isspace()
+        and _PREPOSITION_IN_RE.match(match.string, match.end())
+        and match.start() not in inch_starts
+    ):
+        # Keep "IN" out of the later acronym expansion.
+        return f"{number} in"
     singular, plural = _UNITS[unit]
     unit_words = singular if _numeric_is_one(number) else plural
     return f"{_number_to_words(number)} {unit_words}"
@@ -427,7 +452,8 @@ def normalize_english_text(text: str) -> str:
     text = _PHONE_RE.sub(_replace_phone, text)
     text = _MONEY_RE.sub(_replace_money, text)
     text = _PERCENT_RE.sub(_replace_percent, text)
-    text = _UNIT_RE.sub(_replace_unit, text)
+    inch_starts = {m.end() for m in _INCH_PREFIX_RE.finditer(text)}
+    text = _UNIT_RE.sub(lambda m: _replace_unit(m, inch_starts), text)
     text = _FRACTION_RE.sub(_replace_fraction, text)
     text = _ORDINAL_RE.sub(_replace_ordinal, text)
     text = _DECIMAL_RE.sub(lambda m: _number_to_words(m.group("number")), text)

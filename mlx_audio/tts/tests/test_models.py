@@ -12,6 +12,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from mlx_audio.tts.tests.snac_backend import snac_backend
+
 
 # Create a patch for the deprecated open_text function
 def patched_open_text(package, resource):
@@ -499,6 +501,69 @@ class TestKittenTTSModel(unittest.TestCase):
             tokens.extend(model._text_cleaner(" ") + chunk[1:-1])
         self.assertEqual(tokens, model._text_cleaner("one" + " zero" * 99))
 
+    def test_chunk_text_keeps_decimals_and_sentence_punctuation(self):
+        from mlx_audio.tts.models.kitten_tts.kitten_tts import chunk_text
+
+        self.assertEqual(
+            chunk_text("Prices rose 3.5 percent. Are you sure? Yes!", max_len=40),
+            ["Prices rose 3.5 percent.", "Are you sure?", "Yes!"],
+        )
+        self.assertEqual(
+            chunk_text("Wait... what?! Fine.", max_len=40),
+            ["Wait...", "what?!", "Fine."],
+        )
+
+    def test_chunk_text_keeps_closing_quotes_with_the_sentence(self):
+        from mlx_audio.tts.models.kitten_tts.kitten_tts import chunk_text
+
+        for quoted in ('"Sure?!"', "“Sure?!”", "‘Sure?!’", "(“Sure?!”)"):
+            with self.subTest(quoted=quoted):
+                self.assertEqual(
+                    chunk_text(f"{quoted} She nodded in agreement.", max_len=24),
+                    [quoted, "She nodded in agreement."],
+                )
+
+    def test_generate_passes_cleaned_sentences_to_phonemizer(self):
+        from mlx_audio.tts.models.kitten_tts import Model, ModelConfig
+
+        model = Model(ModelConfig.from_dict(self._config()))
+        model.voices["voice"] = np.zeros((1, 256), dtype=np.float32)
+        model._phonemizer = MagicMock()
+        phonemize = model._phonemizer.phonemize
+        # eSpeak omits empty utterances from its result.
+        phonemize.side_effect = lambda texts: [text for text in texts if text]
+        cases = [
+            ("3.5. Sure? Yes!", 8, ["three point five.", "sure?", "yes!"]),
+            ("Sure? Yes!", 400, ["sure? yes!"]),
+            (
+                "He asked, “Are you sure?” She nodded in agreement.",
+                32,
+                ["he asked are you sure?", "she nodded in agreement."],
+            ),
+            ("She paused. ... Then we left.", 16, ["she paused.", "then we left."]),
+            ("... ...", 4, []),
+            ("<br>", 400, []),
+        ]
+        for text, chunk_size, expected in cases:
+            with self.subTest(text=text):
+                phonemize.reset_mock()
+                with patch.object(Model, "__call__", return_value=mx.ones(32)):
+                    results = list(
+                        model.generate(
+                            text,
+                            voice="voice",
+                            chunk_size=chunk_size,
+                            crossfade_ms=0,
+                            fade_out_ms=0,
+                            tail_silence_ms=0,
+                        )
+                    )
+                self.assertEqual(
+                    [call.args[0] for call in phonemize.call_args_list],
+                    [[sentence] for sentence in expected],
+                )
+                self.assertEqual(len(results), len(expected))
+
     def test_phoneme_chunks_keep_words_together_unless_one_exceeds_the_limit(self):
         from mlx_audio.tts.models.kitten_tts.kitten_tts import TextCleaner
 
@@ -544,6 +609,27 @@ class TestKittenTTSModel(unittest.TestCase):
 
 
 class TestBarkModel(unittest.TestCase):
+    def test_generate_counts_waveform_samples(self):
+        from mlx_audio.tts.models.bark import bark
+
+        model = SimpleNamespace(
+            tokenizer=None, config=SimpleNamespace(sample_rate=24000)
+        )
+        with (
+            patch.object(bark, "Pipeline") as pipeline,
+            patch.object(bark, "time") as clock,
+        ):
+            pipeline.return_value.return_value = [(mx.zeros((1, 24000)), [1, 2])]
+            clock.time.side_effect = [0, 0.75]
+            result = next(bark.Model.generate(model, "Hello"))
+
+        self.assertEqual(result.audio.shape, (24000,))
+        self.assertEqual(result.samples, 24000)
+        self.assertEqual(result.audio_samples["samples"], 24000)
+        self.assertEqual(result.audio_samples["samples-per-sec"], 32000)
+        self.assertEqual(result.audio_duration, "00:00:01.000")
+        self.assertEqual(result.real_time_factor, 0.75)
+
     @patch("mlx_audio.tts.models.bark.bark.BertTokenizer")
     def test_init(self, mock_tokenizer):
         """Test BarkModel initialization."""
@@ -590,7 +676,8 @@ class TestBarkModel(unittest.TestCase):
             codec_config={},
         )
 
-        model = Model(config)
+        with patch("mlx_audio.tts.models.bark.bark.BertTokenizer.from_pretrained"):
+            model = Model(config)
 
         # Test with transformer weights
         weights = {
@@ -732,6 +819,10 @@ class TestBarkPipeline(unittest.TestCase):
 
 
 class TestLlamaModel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(snac_backend("llama"))
+
     @property
     def _default_config(self):
         return {
@@ -759,7 +850,7 @@ class TestLlamaModel(unittest.TestCase):
             "layer_types": ["full_attention"] * 28,
         }
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.llama.llama.AutoTokenizer")
     def test_init(self, mock_tokenizer):
         """Test LlamaModel initialization."""
         from mlx_audio.tts.models.llama.llama import Model, ModelConfig
@@ -776,8 +867,10 @@ class TestLlamaModel(unittest.TestCase):
 
         # Check that model was created
         self.assertIsInstance(model, Model)
+        mock_tokenizer.from_pretrained.assert_called_once_with(config.tokenizer_name)
+        self.assertIs(model.tokenizer, mock_tokenizer_instance)
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.llama.llama.AutoTokenizer")
     def test_generate(self, mock_tokenizer):
         """Test generate method."""
         from mlx_audio.tts.models.llama.llama import Model, ModelConfig
@@ -786,12 +879,11 @@ class TestLlamaModel(unittest.TestCase):
         mock_tokenizer_instance = MagicMock()
 
         def mock_tokenize(text, return_tensors=None):
-            result = MagicMock()
-            result.input_ids = mx.array([[1, 2, 3, 4]], dtype=mx.int64)
-            return result
+            return SimpleNamespace(
+                input_ids=mx.arange(len(text.split()), dtype=mx.int64)[None, :]
+            )
 
         mock_tokenizer_instance.side_effect = mock_tokenize
-        mock_tokenizer_instance.__call__ = mock_tokenize
         mock_tokenizer.from_pretrained.return_value = mock_tokenizer_instance
 
         config = ModelConfig(**self._default_config)
@@ -890,6 +982,10 @@ class TestLlamaModel(unittest.TestCase):
 
 
 class TestQwen3Model(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(snac_backend("qwen3"))
+
     @property
     def _default_config(self):
         return {
@@ -1069,7 +1165,7 @@ class TestOuteTTSModel(unittest.TestCase):
             "vocab_size": 134400,
         }
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.outetts.outetts.AutoTokenizer")
     def test_init(self, mock_tokenizer):
         """Test initialization."""
         from mlx_audio.tts.models.outetts.outetts import Model, ModelConfig
@@ -1086,8 +1182,10 @@ class TestOuteTTSModel(unittest.TestCase):
 
         # Check that model was created
         self.assertIsInstance(model, Model)
+        mock_tokenizer.from_pretrained.assert_called_once_with(config.tokenizer_name)
+        self.assertIs(model.tokenizer, mock_tokenizer_instance)
 
-    @patch("transformers.AutoTokenizer")
+    @patch("mlx_audio.tts.models.outetts.outetts.AutoTokenizer")
     def test_generate(self, mock_tokenizer):
         """Test generate method."""
         from mlx_audio.tts.models.outetts.outetts import Model, ModelConfig
@@ -2176,6 +2274,57 @@ class TestChatterboxTurboModel(unittest.TestCase):
         self.assertIn("unknown.param", result)
 
 
+class TestChatterboxTurboPerCallVoice(unittest.TestCase):
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.T3")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.S3Gen")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.VoiceEncoder")
+    @patch("mlx_audio.tts.models.chatterbox_turbo.chatterbox_turbo.S3TokenizerV2")
+    def test_ref_audio_does_not_replace_built_in_voice(
+        self, mock_s3_tokenizer, mock_ve, mock_s3gen, mock_t3
+    ):
+        """A ref_audio clone applies to its own call, not to later calls."""
+        from mlx_audio.tts.models.chatterbox_turbo import (
+            ChatterboxTurboTTS,
+            Conditionals,
+        )
+        from mlx_audio.tts.models.chatterbox_turbo.models.t3 import T3Cond
+
+        built_in = Conditionals(
+            t3=T3Cond(
+                speaker_emb=mx.zeros((1, 256)),
+                cond_prompt_speech_tokens=mx.zeros((1, 4), dtype=mx.int32),
+            ),
+            gen={},
+        )
+        ref_audio = np.sin(np.linspace(0, 2000, 24000 * 6)).astype(np.float32)
+
+        model = ChatterboxTurboTTS(config_or_t3={})
+        model._conds = built_in
+        model.tokenizer = MagicMock(
+            return_value=MagicMock(input_ids=np.zeros((1, 4), dtype=np.int32))
+        )
+        model.t3.hp.speech_cond_prompt_len = 0
+        model.t3.hp.emotion_adv = False
+        model.t3.inference_turbo.return_value = mx.zeros((1, 4), dtype=mx.int32)
+        model.s3gen.inference.return_value = (mx.zeros((1, 100)), None)
+        model.ve.embeds_from_wavs.return_value = np.ones((1, 256), dtype=np.float32)
+        model._extract_conditionals = MagicMock(return_value=({}, mx.zeros((1, 4))))
+
+        list(
+            model.generate(
+                "Hello there.", ref_audio=ref_audio, sample_rate=24000, watermark=False
+            )
+        )
+        list(model.generate("Hello there.", watermark=False))
+
+        speaker_embs = [
+            call.kwargs["t3_cond"].speaker_emb.sum().item()
+            for call in model.t3.inference_turbo.call_args_list
+        ]
+        self.assertEqual(speaker_embs, [256.0, 0.0])
+        self.assertIs(model._conds, built_in)
+
+
 class TestChatterboxTurboConditionals(unittest.TestCase):
     def test_conditionals_dataclass(self):
         """Test Conditionals dataclass creation."""
@@ -2384,6 +2533,59 @@ class TestSoprano(unittest.TestCase):
         self.assertIn("dollar", normalize_numbers("$5"))
         self.assertIn("first", normalize_numbers("1st"))
 
+    def test_scaled_dollar_amounts(self):
+        from mlx_audio.tts.models.soprano.text import clean_text, normalize_numbers
+
+        scaled_amounts = {
+            "$1.5 million": "one point five million dollars",
+            "$1.05M": "one point zero five million dollars",
+            "$0.01B": "zero point zero one billion dollars",
+            "$1.005 million": "one point zero zero five million dollars",
+            "$1.25 billion": "one point two five billion dollars",
+            "They raised $2 billion today.": "They raised two billion dollars today.",
+            "$2.5M": "two point five million dollars",
+            "$5M": "five million dollars",
+            "$3K": "three thousand dollars",
+            "$10 Million": "ten million dollars",
+            "$1,250 million": "one thousand two hundred fifty million dollars",
+            "$5-million budget": "five million dollar budget",
+            "a $5 million deal": "a five million dollar deal",
+            "An $8M telescope": "An eight million dollar telescope",
+            "their $2B investment": "their two billion dollar investment",
+            "$5 million a year": "five million dollars a year",
+            "a $12 million-dollar deal": "a twelve million-dollar deal",
+            "$5 million dollars": "five million dollars",
+        }
+        for value, expected in scaled_amounts.items():
+            with self.subTest(value=value):
+                self.assertEqual(normalize_numbers(value), expected)
+                self.assertEqual(clean_text(value), expected.lower())
+
+        plain_amounts = {
+            "$5": "five dollars",
+            "$1.01": "one dollar, one cent",
+            "$3.50": "three dollars, fifty cents",
+        }
+        for value, expected in plain_amounts.items():
+            with self.subTest(value=value):
+                self.assertEqual(normalize_numbers(value), expected)
+
+    def test_scaled_dollars_respect_dashes(self):
+        from mlx_audio.tts.models.soprano.text import clean_text, normalize_numbers
+
+        self.assertEqual(
+            clean_text("Raffle tickets are $5\u2014million-dollar prizes await."),
+            "raffle tickets are five dollars - million-dollar prizes await.",
+        )
+        self.assertEqual(
+            normalize_numbers("$5 - Million Dollar Baby"),
+            "five dollars - Million Dollar Baby",
+        )
+        self.assertEqual(
+            clean_text("It cost $2 million\u2014dollars were scarce."),
+            "it cost two million dollars - dollars were scarce.",
+        )
+
     def test_ordinals(self):
         from mlx_audio.tts.models.soprano.text import normalize_numbers
 
@@ -2400,12 +2602,25 @@ class TestSoprano(unittest.TestCase):
         from mlx_audio.tts.models.soprano.text import clean_text, normalize_numbers
 
         # Decimals must be spoken, not left as a literal "word.word" token.
-        self.assertEqual(normalize_numbers("3.14"), "three point fourteen")
+        self.assertEqual(normalize_numbers("3.14"), "three point one four")
         self.assertEqual(normalize_numbers("2.5"), "two point five")
         self.assertEqual(normalize_numbers("version 2.0"), "version two point zero")
         self.assertEqual(
             clean_text("I have 2.5 liters"), "i have two point five liters"
         )
+        # The digits after the point are read one by one, zeros included.
+        digits = {
+            "3.05": "three point zero five",
+            "0.001": "zero point zero zero one",
+            "10.10": "ten point one zero",
+            "3.14159": "three point one four one five nine",
+            "1.2024": "one point two zero two four",
+            "3.05 million": "three point zero five million",
+            "97.50th": "ninety seven point five zeroth",
+        }
+        for value, expected in digits.items():
+            with self.subTest(value=value):
+                self.assertEqual(normalize_numbers(value), expected)
         # Dollar amounts still route through the currency handler.
         self.assertIn("dollar", normalize_numbers("$3.50"))
         # Bare integers are unaffected.
@@ -2567,6 +2782,7 @@ class TestSoprano(unittest.TestCase):
         """Test ordinal to words conversion."""
         from mlx_audio.tts.models.soprano.text import _ordinal_to_words
 
+        self.assertEqual(_ordinal_to_words(0), "zeroth")
         self.assertEqual(_ordinal_to_words(1), "first")
         self.assertEqual(_ordinal_to_words(2), "second")
         self.assertEqual(_ordinal_to_words(3), "third")
@@ -2631,6 +2847,35 @@ class TestSoprano(unittest.TestCase):
 
         self.assertEqual(len(audio.shape), 2)
         self.assertEqual(audio.shape[0], 1)
+
+    def test_istft_head_matches_reference_istft(self):
+        """The reference head zeroes the DC and Nyquist bins, then calls
+        torch.istft(center=True) with torch.hann_window (periodic), which
+        divides the overlap-add by the summed squared window."""
+        from mlx_audio.tts.models.soprano.decoder import ISTFTHead
+
+        n_fft, hop, frames = 16, 4, 8
+        mx.random.seed(0)
+        head = ISTFTHead(dim=8, n_fft=n_fft, hop_length=hop)
+        x = mx.random.normal((1, frames, 8))
+        audio = np.array(head(x))[0]
+
+        out = np.array(head.out(x), dtype=np.float64)[0].T
+        mag = np.minimum(np.exp(out[: n_fft // 2 + 1]), 1e2)
+        spec = mag * np.exp(1j * out[n_fft // 2 + 1 :])
+        spec[0] = 0
+        spec[-1] = 0
+        window = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n_fft) / n_fft)
+        length = n_fft + hop * (frames - 1)
+        signal = np.zeros(length)
+        envelope = np.zeros(length)
+        for i, frame in enumerate(np.fft.irfft(spec, n=n_fft, axis=0).T):
+            signal[i * hop : i * hop + n_fft] += frame * window
+            envelope[i * hop : i * hop + n_fft] += window**2
+        trim = slice(n_fft // 2, length - n_fft // 2)
+        expected = signal[trim] / envelope[trim]
+
+        np.testing.assert_allclose(audio, expected, rtol=1e-4, atol=1e-4)
 
 
 class TestQwen3TTSModel(unittest.TestCase):
@@ -3604,7 +3849,9 @@ class TestQwen3TTSGenerateICL(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(len(results), 51)
+        self.assertEqual(len(results), 52)
+        self.assertTrue(results[-1].is_final_chunk)
+        self.assertEqual(results[-1].samples, 0)
         decoder_calls = model.speech_tokenizer.decoder.streaming_step.call_args_list
         # One reference-priming call precedes the 51 generated audio chunks.
         self.assertEqual(len(decoder_calls), 52)
@@ -3789,22 +4036,21 @@ class TestQwen3TTSGenerateICL(unittest.TestCase):
         model.speech_tokenizer.has_encoder = False
         ref_audio = mx.random.normal((24000,))
 
-        with patch.object(model, "_generate_icl") as mock_icl:
-            mock_icl.return_value = iter([])
-            # This will fall through to the non-ICL base path
-            # which would call _generate_base or similar
-            try:
-                list(
-                    model.generate(
-                        text="Hello",
-                        ref_audio=ref_audio,
-                        ref_text="Ref",
-                    )
+        with (
+            patch.object(model, "_generate_icl") as mock_icl,
+            patch.object(
+                model,
+                "_prepare_generation_inputs",
+                wraps=model._prepare_generation_inputs,
+            ) as prepare_base,
+        ):
+            list(
+                model.generate(
+                    text="Hello", ref_audio=ref_audio, ref_text="Ref", max_tokens=1
                 )
-            except Exception:
-                pass  # May fail in non-ICL path, that's fine
+            )
 
-        # Should NOT have called _generate_icl
+        prepare_base.assert_called_once()
         mock_icl.assert_not_called()
 
     def test_generate_routing_no_icl_without_ref_text(self):
@@ -3812,19 +4058,21 @@ class TestQwen3TTSGenerateICL(unittest.TestCase):
         model = self._make_icl_model()
         ref_audio = mx.random.normal((24000,))
 
-        with patch.object(model, "_generate_icl") as mock_icl:
-            mock_icl.return_value = iter([])
-            try:
-                list(
-                    model.generate(
-                        text="Hello",
-                        ref_audio=ref_audio,
-                        ref_text=None,
-                    )
+        with (
+            patch.object(model, "_generate_icl") as mock_icl,
+            patch.object(
+                model,
+                "_prepare_generation_inputs",
+                wraps=model._prepare_generation_inputs,
+            ) as prepare_base,
+        ):
+            list(
+                model.generate(
+                    text="Hello", ref_audio=ref_audio, ref_text=None, max_tokens=1
                 )
-            except Exception:
-                pass
+            )
 
+        prepare_base.assert_called_once()
         mock_icl.assert_not_called()
 
     def test_batch_supports_shared_ref_but_not_continuous(self):
@@ -4824,36 +5072,26 @@ class TestIrodoriNormalizeText(unittest.TestCase):
 
     def test_matches_upstream_reference(self):
         """Differential check against Irodori-TTS/irodori_tts/text_normalization.py."""
-        import importlib.util
-        import os
-
-        root = os.environ.get("IRODORI_TTS_UPSTREAM")
-        candidates = [root] if root else []
-        candidates.append(os.path.expanduser("~/ghq/github.com/Aratako/Irodori-TTS"))
-        upstream = next(
-            (
-                path
-                for path in (
-                    os.path.join(c, "irodori_tts", "text_normalization.py")
-                    for c in candidates
-                )
-                if os.path.isfile(path)
-            ),
-            None,
+        from mlx_audio.tts.tests.irodori_upstream import (
+            load_upstream_normalization,
+            upstream_normalization_version,
         )
-        if upstream is None:
+
+        module = load_upstream_normalization()
+        if module is None:
             self.skipTest(
                 "upstream Irodori-TTS checkout not available "
                 "(set IRODORI_TTS_UPSTREAM to its root)"
             )
-
-        from mlx_audio.tts.models.irodori_tts.text import normalize_text
-
-        spec = importlib.util.spec_from_file_location("_up_tn", upstream)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        if upstream_normalization_version(module) != 4:
+            # A checkout only ships the normalisation of its own version, so
+            # v1-v4 has nothing to compare against once it has moved to v5.
+            # test_irodori_v5.py runs the same check for normalize_text_v5.
+            self.skipTest("upstream checkout ships v5 normalisation, not v1-v4")
 
         import random
+
+        from mlx_audio.tts.models.irodori_tts.text import normalize_text
 
         alphabet = "あいうテスト。、！？…・「」（）ＡＢ12ｱｲ　 ~〜㈱Ⅲ()[]n\t♥●"
         random.seed(0)
@@ -7070,6 +7308,24 @@ class TestAudioDiTModel(unittest.TestCase):
         self.assertEqual(latent.shape[1], prompt_dur)
         self.assertGreater(prompt_dur, 0)
 
+    def test_stream_decode_times_only_emitted_samples(self):
+        # With six frames of overlap, the two outputs have 18 and 24 frames.
+        latent = mx.zeros((1, 42, self.cfg.latent_dim))
+        sr = self.cfg.sampling_rate
+        with patch(
+            "mlx_audio.tts.models.longcat_audiodit.longcat_audiodit.time_module"
+        ) as clock:
+            clock.time.side_effect = [0.25, 10, 10.5]
+            results = list(
+                self.model._stream_decode(
+                    latent, sr, 0.0, chunk_seconds=0.008, overlap_seconds=0.002
+                )
+            )
+        self.assertEqual([r.processing_time_seconds for r in results], [0.25, 0.5])
+        self.assertEqual(results[1].audio_duration, "00:00:00.008")
+        self.assertAlmostEqual(results[1].real_time_factor, 0.5 / 0.008)
+        self.assertEqual(results[1].audio_samples["samples-per-sec"], 384)
+
     def test_stream_decode_emits_each_frame_once(self):
         ratio = self.cfg.vae_config.downsampling_ratio
         sr = self.cfg.sampling_rate
@@ -7790,6 +8046,12 @@ class TestOmniVoiceGenerate(unittest.TestCase):
 
 
 class TestOmniVoiceCloneUtils(unittest.TestCase):
+    def test_blank_transcript_does_not_add_a_text_prefix(self):
+        from mlx_audio.tts.models.omnivoice.omnivoice import _combine_text
+
+        self.assertEqual(_combine_text("Hello", " \t\n"), _combine_text("Hello"))
+        self.assertEqual(_combine_text("Hello", "  Reference.  "), "Reference. Hello")
+
     def test_remove_silence_matches_omnivoice_gap_policy(self):
         from mlx_audio.tts.models.omnivoice.utils import _remove_silence
 
@@ -8499,6 +8761,36 @@ class TestOmniVoiceIterativeUnmaskBatch(unittest.TestCase):
         )
         return Model(cfg)
 
+    def test_padding_does_not_change_greedy_tokens(self):
+        from mlx_audio.tts.models.omnivoice.generation import iterative_unmask_batch
+        from mlx_audio.tts.models.omnivoice.omnivoice import _pack_batch
+
+        mx.random.seed(42)
+        model = self._make_model()
+
+        def generate(rows):
+            inputs = [
+                model._prepare_inference_inputs(
+                    mx.array([1]), mx.array([2]), target_len, mx.full((ref_len, 8), 3)
+                )
+                for ref_len, target_len in rows
+            ]
+            packed = _pack_batch(
+                inputs,
+                [target_len for _, target_len in rows],
+                model.config.audio_mask_id,
+            )
+            return iterative_unmask_batch(
+                model, packed, num_steps=4, position_temperature=0, t_shift=1.0
+            )[0]
+
+        row = (24, 8)
+        alone = generate([row])
+        # Vary only the conditioned length, then only the guidance target length.
+        for neighbor in [(56, 8), (8, 24)]:
+            with self.subTest(neighbor=neighbor):
+                self.assertTrue(mx.array_equal(generate([row, neighbor]), alone).item())
+
     def test_returns_list_of_correct_shapes(self):
         from mlx_audio.tts.models.omnivoice.generation import iterative_unmask_batch
         from mlx_audio.tts.models.omnivoice.omnivoice import _pack_batch
@@ -8592,6 +8884,40 @@ class TestOmniVoiceGenerateBatch(unittest.TestCase):
 
 
 class TestOmniVoiceBatchEdgeCases(TestOmniVoiceGenerateBatch):
+    def test_long_reference_is_trimmed_only_without_a_transcript(self):
+        from mlx_audio.audio_io import write
+
+        model = self._make_model()
+        sr = model.sample_rate
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = mx.zeros((1, 2, 8), dtype=mx.int32)
+        tokenizer.decode.return_value = mx.zeros((960,))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.wav"
+            write(str(path), np.full(21 * sr, 0.25, dtype=np.float32), sr)
+            options = dict(
+                ref_audio=path, tokenizer=tokenizer, duration_s=0.04, num_steps=2
+            )
+
+            for transcript, seconds in [("Full transcript", 21), (" \t\n", 10)]:
+                with self.subTest(mode="single", transcript=transcript):
+                    next(model.generate("Hello", ref_text=transcript, **options))
+                    self.assertEqual(
+                        tokenizer.encode.call_args.args[0].shape[1], seconds * sr
+                    )
+
+            with self.subTest(mode="batch"):
+                tokenizer.encode.reset_mock()
+                model.generate_batch(
+                    ["Hello", "Goodbye", "Again"],
+                    ref_text=["", "Full transcript", " \t\n"],
+                    **options,
+                )
+                self.assertEqual(
+                    [call.args[0].shape[1] for call in tokenizer.encode.call_args_list],
+                    [10 * sr, 21 * sr, 10 * sr],
+                )
+
     def test_mismatched_list_lengths_raises(self):
         from mlx_audio.tts.models.omnivoice.omnivoice import _ensure_list
 
@@ -8668,6 +8994,26 @@ class TestMeloTTSConfig(unittest.TestCase):
 
 class TestMeloTTSModel(unittest.TestCase):
     """Tests for MeloTTS model instantiation and components."""
+
+    def test_stream_timing_excludes_previous_chunks(self):
+        from mlx_audio.tts.models.melotts import Model
+
+        model = Model(self._default_config)
+        hop = int(np.prod(model.config.upsample_rates))
+        model._prepare_inputs = MagicMock(
+            return_value=(mx.zeros((1, 32, 6)), None, {"phone_ids": [1, 2]})
+        )
+        model.dec = lambda z, g: mx.zeros((1, 1, z.shape[-1] * hop))
+        with patch("mlx_audio.tts.models.melotts.melotts.time") as clock:
+            clock.time.side_effect = [0, 0.25, 10, 10.5, 20]
+            results = list(
+                model.generate(
+                    "Hello", stream=True, streaming_interval=4 * hop / model.sample_rate
+                )
+            )
+        self.assertEqual([r.processing_time_seconds for r in results], [0.25, 0.5])
+        self.assertEqual(results[1].samples, 2 * hop)
+        self.assertEqual(results[1].audio_samples["samples-per-sec"], 4 * hop)
 
     @property
     def _default_config(self):
@@ -9142,7 +9488,7 @@ def _tiny_voxcpm2_args():
         num_attention_heads=4,
         num_key_value_heads=2,
         intermediate_size=128,
-        vocab_size=100,
+        vocab_size=128,  # Include the audio special tokens (101–104).
         use_mup=False,
         scale_emb=12,
         scale_depth=1.4,
@@ -9631,6 +9977,65 @@ class TestVoxCPM2Model(unittest.TestCase):
         # Check tokenizer.tokenize was called with prefixed text
         call_args = model.tokenizer.tokenize.call_args[0][0]
         self.assertTrue(call_args.startswith("(A warm voice)"))
+
+    def _tiny_generate_model(self):
+        from unittest.mock import MagicMock
+
+        from mlx_audio.tts.models.voxcpm2.voxcpm2 import Model
+
+        model = Model(_tiny_voxcpm2_args())
+        mx.eval(model.parameters())
+        model.tokenizer = MagicMock()
+        model.tokenizer.tokenize = MagicMock(return_value=["hello"])
+        model.tokenizer.convert_tokens_to_ids = MagicMock(return_value=[1, 2, 3])
+        return model
+
+    def test_generate_clears_cache_before_returning_audio(self):
+        """Library callers of generate() get the MLX buffer cache released."""
+        model = self._tiny_generate_model()
+        calls = []
+        real_eval = mx.eval
+
+        def eval_and_record(*args):
+            calls.append(("eval", args))
+            return real_eval(*args)
+
+        def clear_and_record():
+            calls.append(("clear_cache", ()))
+            clock.perf_counter.return_value = 2.0
+
+        with (
+            patch("mlx_audio.tts.models.voxcpm2.voxcpm2.time") as clock,
+            patch(
+                "mlx_audio.tts.models.voxcpm2.voxcpm2.mx.eval",
+                side_effect=eval_and_record,
+            ),
+            patch(
+                "mlx_audio.tts.models.voxcpm2.voxcpm2.mx.clear_cache",
+                side_effect=clear_and_record,
+            ) as mock_clear_cache,
+        ):
+            clock.perf_counter.return_value = 0.0
+            gen = model.generate(text="Hello", max_tokens=2, min_tokens=0)
+            result = next(gen)
+            # Cleared before the result is returned, so a caller that stops
+            # after the first result is covered too.
+            mock_clear_cache.assert_called_once_with()
+            self.assertEqual(list(gen), [])
+
+        mock_clear_cache.assert_called_once_with()
+        self.assertGreater(result.samples, 0)
+        self.assertEqual(result.processing_time_seconds, 2.0)
+        self.assertAlmostEqual(
+            result.real_time_factor, result.samples / result.sample_rate / 2.0
+        )
+        # The audio is computed before the clear; otherwise its decode buffers
+        # would land in the cache afterwards.
+        names = [name for name, _ in calls]
+        clear_at = names.index("clear_cache")
+        self.assertGreater(clear_at, 0)
+        self.assertEqual(names[clear_at - 1], "eval")
+        self.assertIs(calls[clear_at - 1][1][0], result.audio)
 
 
 class MossFakeTokenizer:

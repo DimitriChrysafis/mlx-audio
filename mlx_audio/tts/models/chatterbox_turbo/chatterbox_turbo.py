@@ -138,6 +138,41 @@ class ChatterboxTurboTTS(nn.Module):
         self._s3tokenizer = s3tokenizer or S3TokenizerV2("speech_tokenizer_v2_25hz")
         self.conds = conds
         self.local_path = local_path
+        self._watermarker = None
+
+    def _apply_watermark(
+        self, wav: mx.array, enabled: bool = True, *, streaming: bool = False
+    ) -> mx.array:
+        """Apply Resemble Perth implicit watermark when `resemble-perth` is installed."""
+        if not enabled or wav.size == 0:
+            return wav
+        watermarker = self._watermarker
+        if watermarker is False:
+            return wav
+        if watermarker is None:
+            try:
+                import perth
+
+                watermarker = perth.PerthImplicitWatermarker()
+                if watermarker is None:
+                    self._watermarker = False
+                    return wav
+                self._watermarker = watermarker
+            except Exception:
+                self._watermarker = False
+                return wav
+        audio = np.asarray(wav, dtype=np.float32)
+        if streaming:
+            # Perth needs >32 ms for reflection padding and reconstructs only
+            # whole 10 ms hops. Keep every sample at stream boundaries.
+            hop = self.sample_rate // 100
+            padded_size = max(4, math.ceil(wav.size / hop)) * hop
+            if padded_size > wav.size:
+                audio = np.pad(audio, (0, padded_size - wav.size))
+        watermarked = watermarker.apply_watermark(audio, sample_rate=self.sample_rate)
+        if streaming:
+            watermarked = watermarked[: wav.size]
+        return mx.array(watermarked, dtype=wav.dtype)
 
     @property
     def sample_rate(self) -> int:
@@ -703,22 +738,13 @@ class ChatterboxTurboTTS(nn.Module):
 
         return s3gen_ref_dict, t3_cond_prompt_tokens
 
-    def prepare_conditionals(
+    def _build_conditionals(
         self,
         ref_audio: Union[str, mx.array, np.ndarray],
         sample_rate: Optional[int] = None,
         exaggeration: float = 0.5,
         norm_loudness: bool = True,
-    ):
-        """
-        Prepare conditioning from a reference audio file or array.
-
-        Args:
-            ref_audio: Path to reference audio file or audio array (should be > 5 seconds)
-            sample_rate: Sample rate of audio array (required if ref_audio is array)
-            exaggeration: Emotion exaggeration factor (not used in Turbo)
-            norm_loudness: Whether to normalize loudness
-        """
+    ) -> Conditionals:
         # Handle string path vs array input
         if isinstance(ref_audio, str):
             # Load reference audio at 24kHz for S3Gen
@@ -768,7 +794,6 @@ class ChatterboxTurboTTS(nn.Module):
             ),
         )
 
-        self._conds = Conditionals(t3_cond, s3gen_ref_dict)
         cond_arrays = [
             ve_embed,
             t3_cond_prompt_tokens,
@@ -776,6 +801,27 @@ class ChatterboxTurboTTS(nn.Module):
             *s3gen_ref_dict.values(),
         ]
         mx.eval(*(x for x in cond_arrays if isinstance(x, mx.array)))
+        return Conditionals(t3_cond, s3gen_ref_dict)
+
+    def prepare_conditionals(
+        self,
+        ref_audio: Union[str, mx.array, np.ndarray],
+        sample_rate: Optional[int] = None,
+        exaggeration: float = 0.5,
+        norm_loudness: bool = True,
+    ):
+        """
+        Prepare conditioning from a reference audio file or array.
+
+        Args:
+            ref_audio: Path to reference audio file or audio array (should be > 5 seconds)
+            sample_rate: Sample rate of audio array (required if ref_audio is array)
+            exaggeration: Emotion exaggeration factor (not used in Turbo)
+            norm_loudness: Whether to normalize loudness
+        """
+        self._conds = self._build_conditionals(
+            ref_audio, sample_rate, exaggeration, norm_loudness
+        )
 
     def generate(
         self,
@@ -794,6 +840,7 @@ class ChatterboxTurboTTS(nn.Module):
         streaming_interval: float = 2.0,
         split_pattern: Optional[str] = r"(?<=[.!?])\s+",
         max_tokens: int = 800,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -814,7 +861,8 @@ class ChatterboxTurboTTS(nn.Module):
             stream: Whether to stream audio chunks as they're generated
             streaming_interval: Time interval in seconds for streaming chunks
             split_pattern: Regex pattern to split long text into chunks (default: sentence boundaries)
-            max_tokens: Maximum tokens per chunk to maintain quality (default: 900)
+            max_tokens: Maximum speech tokens per text chunk (default: 800)
+            watermark: Apply Perth watermarking when available, including while streaming.
 
         Yields:
             GenerationResult with generated waveform and metrics
@@ -841,21 +889,23 @@ class ChatterboxTurboTTS(nn.Module):
                 chunk_size=chunk_size,
                 split_pattern=split_pattern,
                 max_tokens=max_tokens,
+                watermark=watermark,
                 **kwargs,
             )
             return
 
         # Prepare conditionals if audio prompt provided
         if ref_audio is not None:
-            self.prepare_conditionals(
+            conds = self._build_conditionals(
                 ref_audio,
                 sample_rate=sample_rate,
                 exaggeration=exaggeration,
                 norm_loudness=norm_loudness,
             )
         else:
+            conds = self._conds
             assert (
-                self._conds is not None
+                conds is not None
             ), "Please `prepare_conditionals` first or specify `ref_audio`"
 
         # Warn about unsupported parameters
@@ -906,8 +956,6 @@ class ChatterboxTurboTTS(nn.Module):
             chunks = [text]
 
         start_time = time.time()
-        total_token_count = 0
-        total_samples = 0
         segment_idx = 0
 
         # Clear any accumulated cache from previous generations
@@ -925,11 +973,10 @@ class ChatterboxTurboTTS(nn.Module):
                 text_tokens = mx.array([[ord(c) for c in chunk[:512]]])
 
             chunk_token_count = text_tokens.shape[1]
-            total_token_count += chunk_token_count
 
             # Generate speech tokens with T3
             speech_tokens = self.t3.inference_turbo(
-                t3_cond=self._conds.t3,
+                t3_cond=conds.t3,
                 text_tokens=text_tokens,
                 temperature=temperature,
                 top_k=top_k,
@@ -940,6 +987,8 @@ class ChatterboxTurboTTS(nn.Module):
 
             # Clear cache after T3 inference
             mx.clear_cache()
+            if speech_tokens.size == 0:
+                continue
 
             # Remove OOV tokens and add silence
             speech_tokens = speech_tokens.reshape(-1)
@@ -952,7 +1001,7 @@ class ChatterboxTurboTTS(nn.Module):
             # Generate waveform with S3Gen
             wav, _ = self.s3gen.inference(
                 speech_tokens=speech_tokens,
-                ref_dict=self._conds.gen,
+                ref_dict=conds.gen,
                 n_cfm_timesteps=2,  # Turbo uses 2 steps
             )
 
@@ -960,8 +1009,9 @@ class ChatterboxTurboTTS(nn.Module):
             if wav.ndim == 2:
                 wav = wav.squeeze(0)
 
+            wav = self._apply_watermark(wav, enabled=watermark)
+            mx.eval(wav)
             samples = wav.shape[0]
-            total_samples += samples
 
             # Calculate timing and metrics
             processing_time = time.time() - start_time
@@ -974,11 +1024,9 @@ class ChatterboxTurboTTS(nn.Module):
             duration_ms = int((audio_duration_seconds % 1) * 1000)
             duration_str = f"{duration_hours:02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
 
-            # Calculate real-time factor based on total audio generated
-            total_audio_duration = total_samples / self.sample_rate
             rtf = (
-                processing_time / total_audio_duration
-                if total_audio_duration > 0
+                processing_time / audio_duration_seconds
+                if audio_duration_seconds
                 else 0
             )
 
@@ -993,7 +1041,7 @@ class ChatterboxTurboTTS(nn.Module):
                 prompt={
                     "tokens": chunk_token_count,
                     "tokens-per-sec": (
-                        round(total_token_count / processing_time, 2)
+                        round(chunk_token_count / processing_time, 2)
                         if processing_time > 0
                         else 0
                     ),
@@ -1001,7 +1049,7 @@ class ChatterboxTurboTTS(nn.Module):
                 audio_samples={
                     "samples": samples,
                     "samples-per-sec": (
-                        round(total_samples / processing_time, 2)
+                        round(samples / processing_time, 2)
                         if processing_time > 0
                         else 0
                     ),
@@ -1010,6 +1058,7 @@ class ChatterboxTurboTTS(nn.Module):
                 peak_memory_usage=mx.get_peak_memory() / 1e9,
             )
 
+            start_time = time.time()
             segment_idx += 1
 
             # Clear cache between chunks
@@ -1031,6 +1080,7 @@ class ChatterboxTurboTTS(nn.Module):
         chunk_size: int = 40,
         split_pattern: Optional[str] = r"(?<=[.!?])\s+",
         max_tokens: int = 800,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -1054,6 +1104,7 @@ class ChatterboxTurboTTS(nn.Module):
             chunk_size: Number of tokens to accumulate before converting to audio
             split_pattern: Regex pattern to split long text into chunks (default: sentence boundaries)
             max_tokens: Maximum tokens per text chunk to maintain quality (default: 800)
+            watermark: Apply Perth watermarking to each audio chunk when available.
 
         Yields:
             GenerationResult with generated audio chunks and metrics
@@ -1062,15 +1113,16 @@ class ChatterboxTurboTTS(nn.Module):
 
         # Prepare conditionals if audio prompt provided
         if ref_audio is not None:
-            self.prepare_conditionals(
+            conds = self._build_conditionals(
                 ref_audio,
                 sample_rate=sample_rate,
                 exaggeration=exaggeration,
                 norm_loudness=norm_loudness,
             )
         else:
+            conds = self._conds
             assert (
-                self._conds is not None
+                conds is not None
             ), "Please `prepare_conditionals` first or specify `ref_audio`"
 
         # Warn about unsupported parameters
@@ -1118,16 +1170,58 @@ class ChatterboxTurboTTS(nn.Module):
             text_chunks = [text]
 
         start_time = time.time()
-        segment_idx = 0
-        total_token_count = 0
-        global_total_samples = 0
+        final_yielded = False
+
+        def make_result(wav, is_final_chunk):
+            processing_time = time.time() - start_time
+            samples = wav.shape[0]
+            audio_duration_seconds = samples / self.sample_rate
+            duration_hours = int(audio_duration_seconds // 3600)
+            duration_mins = int((audio_duration_seconds % 3600) // 60)
+            duration_secs = int(audio_duration_seconds % 60)
+            duration_ms = int((audio_duration_seconds % 1) * 1000)
+            duration_str = f"{duration_hours:02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
+            rtf = (
+                processing_time / audio_duration_seconds
+                if audio_duration_seconds
+                else 0
+            )
+            return GenerationResult(
+                audio=wav,
+                samples=samples,
+                sample_rate=self.sample_rate,
+                segment_idx=segment_idx,
+                token_count=chunk_token_count,
+                audio_duration=duration_str,
+                real_time_factor=round(rtf, 2),
+                prompt={
+                    "tokens": chunk_token_count,
+                    "tokens-per-sec": (
+                        round(chunk_token_count / processing_time, 2)
+                        if processing_time > 0
+                        else 0
+                    ),
+                },
+                audio_samples={
+                    "samples": samples,
+                    "samples-per-sec": (
+                        round(samples / processing_time, 2)
+                        if processing_time > 0
+                        else 0
+                    ),
+                },
+                processing_time_seconds=processing_time,
+                peak_memory_usage=mx.get_peak_memory() / 1e9,
+                is_streaming_chunk=True,
+                is_final_chunk=is_final_chunk,
+            )
 
         # Clear any accumulated cache from previous generations
         mx.clear_cache()
 
         # Process each text chunk
-        for text_chunk_idx, text_chunk in enumerate(text_chunks):
-            is_last_text_chunk = text_chunk_idx == len(text_chunks) - 1
+        for segment_idx, text_chunk in enumerate(text_chunks):
+            is_last_text_chunk = segment_idx == len(text_chunks) - 1
 
             # Tokenize chunk
             if self.tokenizer is not None:
@@ -1140,10 +1234,8 @@ class ChatterboxTurboTTS(nn.Module):
                 text_tokens = mx.array([[ord(c) for c in text_chunk[:512]]])
 
             chunk_token_count = text_tokens.shape[1]
-            total_token_count += chunk_token_count
 
             # Streaming generation - use pre-allocated buffer (in-place approach)
-            max_tokens = 2000  # Pre-allocate for max expected tokens
             accumulated_tokens = mx.zeros((1, max_tokens), dtype=mx.int32)
             num_tokens = 0
             prev_audio_samples = 0
@@ -1151,7 +1243,7 @@ class ChatterboxTurboTTS(nn.Module):
 
             # Generate speech tokens in chunks
             for token_chunk, is_final in self.t3.inference_turbo_stream(
-                t3_cond=self._conds.t3,
+                t3_cond=conds.t3,
                 text_tokens=text_tokens,
                 temperature=temperature,
                 top_k=top_k,
@@ -1162,14 +1254,10 @@ class ChatterboxTurboTTS(nn.Module):
             ):
                 # In-place update of pre-allocated buffer
                 chunk_len = token_chunk.shape[1]
+                if not num_tokens and not chunk_len:
+                    # Immediate EOS or a zero budget has no audio to finalize.
+                    continue
                 mx.eval(token_chunk)
-
-                # Expand buffer if needed
-                if num_tokens + chunk_len > max_tokens:
-                    max_tokens = max_tokens * 2
-                    new_buffer = mx.zeros((1, max_tokens), dtype=mx.int32)
-                    new_buffer[:, :num_tokens] = accumulated_tokens[:, :num_tokens]
-                    accumulated_tokens = new_buffer
 
                 accumulated_tokens[:, num_tokens : num_tokens + chunk_len] = token_chunk
                 num_tokens += chunk_len
@@ -1195,7 +1283,7 @@ class ChatterboxTurboTTS(nn.Module):
                         # For final chunk, use standard inference for complete audio
                         full_audio, _ = self.s3gen.inference(
                             speech_tokens=valid_tokens,
-                            ref_dict=self._conds.gen,
+                            ref_dict=conds.gen,
                             n_cfm_timesteps=2,  # Turbo uses 2 steps
                         )
                         mx.eval(full_audio)
@@ -1206,18 +1294,12 @@ class ChatterboxTurboTTS(nn.Module):
 
                         mx.clear_cache()
 
-                        if prev_audio_samples > 0 and prev_audio_samples < len(
-                            full_audio
-                        ):
-                            new_audio = mx.array(full_audio[prev_audio_samples:])
-                        else:
-                            new_audio = mx.array(full_audio)
-
+                        new_audio = full_audio[prev_audio_samples:]
                         total_samples = len(full_audio)
                     else:
                         new_audio, total_samples = self.s3gen.inference_stream(
                             speech_tokens=valid_tokens,
-                            ref_dict=self._conds.gen,
+                            ref_dict=conds.gen,
                             n_cfm_timesteps=2,  # Turbo uses 2 steps
                             prev_audio_samples=prev_audio_samples,
                             is_final=is_final,
@@ -1226,77 +1308,15 @@ class ChatterboxTurboTTS(nn.Module):
                         mx.eval(new_audio)
                         mx.clear_cache()
 
-                    # Update global sample count
-                    global_total_samples += (
-                        new_audio.shape[0]
-                        if new_audio.ndim == 1
-                        else new_audio.shape[1]
-                    )
-
-                    # Only yield if we have new audio
-                    audio_len = (
-                        new_audio.shape[0]
-                        if new_audio.ndim == 1
-                        else new_audio.shape[1]
-                    )
-                    if audio_len > 0:
-                        # Flatten to 1D if needed
-                        if new_audio.ndim == 2:
-                            wav = new_audio.squeeze(0)
-                        else:
-                            wav = new_audio
-
-                        # Calculate timing and metrics
-                        current_time = time.time()
-                        processing_time = current_time - start_time
-                        samples = wav.shape[0]
-                        audio_duration_seconds = samples / self.sample_rate
-
-                        # Format duration
-                        duration_hours = int(audio_duration_seconds // 3600)
-                        duration_mins = int((audio_duration_seconds % 3600) // 60)
-                        duration_secs = int(audio_duration_seconds % 60)
-                        duration_ms = int((audio_duration_seconds % 1) * 1000)
-                        duration_str = f"{duration_hours:02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
-
-                        # Calculate real-time factor
-                        total_audio_duration = global_total_samples / self.sample_rate
-                        rtf = (
-                            processing_time / total_audio_duration
-                            if total_audio_duration > 0
-                            else 0
-                        )
-
-                        yield GenerationResult(
-                            audio=wav,
-                            samples=samples,
-                            sample_rate=self.sample_rate,
-                            segment_idx=segment_idx,
-                            token_count=chunk_token_count,
-                            audio_duration=duration_str,
-                            real_time_factor=round(rtf, 2),
-                            prompt={
-                                "tokens": total_token_count,
-                                "tokens-per-sec": (
-                                    round(total_token_count / processing_time, 2)
-                                    if processing_time > 0
-                                    else 0
-                                ),
-                            },
-                            audio_samples={
-                                "samples": samples,
-                                "samples-per-sec": (
-                                    round(global_total_samples / processing_time, 2)
-                                    if processing_time > 0
-                                    else 0
-                                ),
-                            },
-                            processing_time_seconds=processing_time,
-                            peak_memory_usage=mx.get_peak_memory() / 1e9,
-                        )
-
-                        segment_idx += 1
-                        prev_audio_samples = total_samples
+                    if new_audio.size == 0:
+                        continue
+                    wav = new_audio.squeeze(0) if new_audio.ndim == 2 else new_audio
+                    wav = self._apply_watermark(wav, enabled=watermark, streaming=True)
+                    is_final_chunk = is_final and is_last_text_chunk
+                    yield make_result(wav, is_final_chunk)
+                    start_time = time.time()
+                    final_yielded = is_final_chunk
+                    prev_audio_samples = total_samples
 
                 except Exception as e:
                     logger.warning(f"Error generating audio chunk: {e}")
@@ -1304,6 +1324,9 @@ class ChatterboxTurboTTS(nn.Module):
 
             # Clear cache between text chunks
             mx.clear_cache()
+
+        if not final_yielded:
+            yield make_result(mx.zeros((0,), dtype=mx.float32), True)
 
         # Clear cache after generation
         mx.clear_cache()

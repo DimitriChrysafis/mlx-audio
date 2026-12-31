@@ -163,8 +163,77 @@ def test_one_unit_amounts_use_singular_english_noun(text, expected):
 
 
 @pytest.mark.parametrize(
+    "text, lang, expected",
+    [
+        ("12:00:30", "en", "twelve hours thirty seconds"),
+        ("9:05:07", "en", "nine hours five minutes seven seconds"),
+        ("1:01:01", "en", "one hour one minute one second"),
+        ("0:00:00", "en", "zero seconds"),
+        ("123:45:00", "en", "one hundred twenty three hours forty five minutes"),
+        ("Run took 0:02:15.", "en", "Run took two minutes fifteen seconds."),
+        ("morning 9:05:07", "en", "morning nine hours five minutes seven seconds"),
+        ("Duration:9:05:07", "en", "Duration:nine hours five minutes seven seconds"),
+        ("1:00:00", "hi", "एक घंटा"),
+        ("0:00:01", "te", "ఒక సెకను"),
+    ],
+)
+def test_hh_mm_ss_is_read_as_a_duration(text, lang, expected):
+    assert normalise_text(text, lang) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("He finished 2nd.", "He finished second."),
+        ("the 21st century", "the twenty first century"),
+        ("his 12th birthday", "his twelfth birthday"),
+        ("7th, 8th and 9th", "seventh, eighth and ninth"),
+        ("the 101st time", "the one hundred first time"),
+        ("the 1,000th visitor", "the one thousandth visitor"),
+        ("100,001st", "one lakh first"),
+        ("1,00,001st", "one lakh first"),
+        ("1,00,002nd", "one lakh second"),
+        ("a 2nd-place finish", "a second-place finish"),
+        ("1st January 2024", "first January two thousand twenty four"),
+        ("January 1st, 2024", "first January two thousand twenty four"),
+        ("on March 3rd", "on third March"),
+    ],
+)
+def test_english_ordinals(text, expected):
+    assert normalise_text(text, "en") == expected
+
+
+@pytest.mark.parametrize(
+    "text, lang, expected",
+    [
+        ("$2 million", "en", "two million dollars"),
+        ("It cost $1.5 billion.", "en", "It cost one point five billion dollars."),
+        ("₹3 million", "en", "three million rupees"),
+        ("$1 million", "en", "one million dollars"),
+        ("$2 million", "hi", "दो million डॉलर"),
+        ("₹1.5 billion", "ta", "ஒன்று புள்ளி ஐந்து billion ரூபாய்"),
+        ("₹2 lakh", "en", "two lakh rupees"),
+    ],
+)
+def test_international_scales_precede_the_currency(text, lang, expected):
+    assert normalise_text(text, lang) == expected
+
+
+@pytest.mark.parametrize(
     "text",
-    ["31/02/2025", "2025-13-04", "01-02/2025", "24:00", "12:75", "₹12,34", "12,34"],
+    [
+        "31/02/2025",
+        "2025-13-04",
+        "01-02/2025",
+        "24:00",
+        "12:75",
+        "₹12,34",
+        "12,34",
+        "1234,001st",
+        "1,00st",
+        "1:60:00",
+        "1:00:60",
+    ],
 )
 def test_invalid_structured_values_remain_intact(text):
     assert normalise_text(text, "en") == text
@@ -306,6 +375,10 @@ def test_supported_formats_against_upstream(upstream, lang):
         "12:00 PM",
         "00:30",
         "6.45 pm",
+        "12:00:30",
+        "9:05:07",
+        "1:01:01",
+        "0:00:00",
         "OTP 482913",
         "PIN 4532",
         "Call 98765 43210.",
