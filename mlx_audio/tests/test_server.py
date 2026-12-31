@@ -626,7 +626,8 @@ def test_stt_streamed_verbose_json_spans_timed_deltas(client, mock_model_provide
         mock_model_provider,
         [
             _FakeStreamResult("hel", language="en", start_time=0.0, end_time=0.5),
-            _FakeStreamResult("lo", start_time=0.5, end_time=1.0),
+            _FakeStreamResult("", start_time=0.5, end_time=0.6),
+            _FakeStreamResult("lo", start_time=0.6, end_time=1.0),
             _FakeStreamResult("!", is_final=True),
         ],
         data={"stream": "true", "response_format": "verbose_json"},
@@ -650,6 +651,81 @@ def test_stt_streamed_verbose_json_string_deltas(client, mock_model_provider):
     )
     assert response.status_code == 200
     assert response.json() == {"text": "hello"}
+
+
+def test_stt_streamed_single_window_preserves_whitespace(client, mock_model_provider):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult(" Hello."),
+            _FakeStreamResult("", start_time=0, end_time=1, is_final=True),
+        ],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json()["text"] == " Hello."
+
+
+@pytest.mark.parametrize("response_format", ["text", "json", "verbose_json"])
+def test_stt_streamed_qwen_audio_chunks(client, mock_model_provider, response_format):
+    """Join tokens verbatim within a window and separate independent windows."""
+    from mlx_audio.stt.models.qwen3_asr import StreamingResult
+
+    records = [
+        StreamingResult("A s", False, None, None, "English"),
+        StreamingResult("ong.", False, None, None, "English"),
+        StreamingResult("", False, 0.0, 4.0, "English"),
+        StreamingResult("Out", False, None, None, "English"),
+        StreamingResult("side.", False, None, None, "English"),
+        StreamingResult("", True, 4.0, 9.0, "English"),
+    ]
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        records,
+        data={"stream": "true", "response_format": response_format},
+    )
+    assert response.status_code == 200
+    expected = "A song. Outside."
+    if response_format == "text":
+        assert response.text == expected
+    elif response_format == "json":
+        assert response.json() == {"text": expected}
+    else:
+        assert response.json() == {
+            "text": expected,
+            "start": 0.0,
+            "end": 9.0,
+            "is_final": True,
+            "language": "English",
+        }
+
+
+@pytest.mark.parametrize(
+    "language, first, second, expected",
+    [
+        ("Chinese", "你", "好", "你好"),
+        ("Japanese", "おは", "よう", "おはよう"),
+        ("Chinese", "New", "York", "New York"),
+        ("English", "One ", " two", "One two"),
+    ],
+)
+def test_stt_streamed_chunk_spacing(
+    client, mock_model_provider, language, first, second, expected
+):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult(first, language=language),
+            _FakeStreamResult("", start_time=0, end_time=1, language=language),
+            _FakeStreamResult(second, language=language),
+        ],
+        data={"stream": "true", "response_format": "text"},
+    )
+    assert response.status_code == 200
+    assert response.text == expected
 
 
 def test_stt_transcriptions_streamed_deltas_keep_ndjson_wire(

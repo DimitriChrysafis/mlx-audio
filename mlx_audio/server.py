@@ -330,10 +330,12 @@ class _BufferedTranscription:
 
     def __init__(self):
         self.deltas: list[str] = []
+        self.chunks: list[str] = []
+        self.languages: list[str | None] = []
+        self.untimed_text = False
         self.metadata: dict[str, Any] = {}
 
     def add(self, record: dict) -> None:
-        self.deltas.append(record.get("text") or "")
         # Keep the first start and the latest known values. Untimed deltas
         # and empty final events must not erase previously reported metadata.
         if self.metadata.get("start") is None and "start" in record:
@@ -342,8 +344,34 @@ class _BufferedTranscription:
             if key in record and (record[key] is not None or key not in self.metadata):
                 self.metadata[key] = record[key]
 
+        start, end = record.get("start"), record.get("end")
+        if text := record.get("text"):
+            self.deltas.append(text)
+            self.untimed_text = start is None and end is None
+        elif (
+            self.untimed_text
+            and start is not None
+            and end is not None
+            and not record.get("is_final")
+        ):
+            # Qwen3-ASR emits untimed tokens followed by an empty timed
+            # boundary between windows. Leave the last window in deltas so
+            # a single window retains its original whitespace.
+            self.chunks.append("".join(self.deltas))
+            self.languages.append(self.metadata.get("language"))
+            self.deltas.clear()
+            self.untimed_text = False
+
     def result(self) -> dict:
-        return {"text": "".join(self.deltas), **self.metadata}
+        text = "".join(self.deltas)
+        if self.chunks:
+            from mlx_audio.stt.models.base import join_chunk_texts
+
+            text = join_chunk_texts(
+                [*self.chunks, text],
+                [*self.languages, self.metadata.get("language")],
+            )
+        return {"text": text, **self.metadata}
 
 
 class STTExecutionAdapter(BaseModelExecutionAdapter):
