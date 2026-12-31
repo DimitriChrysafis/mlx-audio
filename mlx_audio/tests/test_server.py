@@ -587,7 +587,69 @@ def test_stt_transcriptions_streamed_deltas_buffered_formats(
     elif response_format == "json":
         assert response.json() == {"text": "hello world"}
     else:
-        assert response.json()["text"] == "hello world"
+        assert response.json() == {
+            "text": "hello world",
+            "start": 0.0,
+            "end": 1.0,
+            "is_final": True,
+            "language": "en",
+        }
+
+
+def test_stt_streamed_verbose_json_preserves_whisper_metadata(
+    client, mock_model_provider
+):
+    """A timed Whisper result already contains the entire transcript."""
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult(
+                " Hello.", is_final=True, language="en", start_time=0.02, end_time=1.5
+            )
+        ],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "text": " Hello.",
+        "start": 0.02,
+        "end": 1.5,
+        "is_final": True,
+        "language": "en",
+    }
+
+
+def test_stt_streamed_verbose_json_spans_timed_deltas(client, mock_model_provider):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult("hel", language="en", start_time=0.0, end_time=0.5),
+            _FakeStreamResult("lo", start_time=0.5, end_time=1.0),
+            _FakeStreamResult("!", is_final=True),
+        ],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "text": "hello!",
+        "start": 0.0,
+        "end": 1.0,
+        "is_final": True,
+        "language": "en",
+    }
+
+
+def test_stt_streamed_verbose_json_string_deltas(client, mock_model_provider):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        ["hel", "lo"],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"text": "hello"}
 
 
 def test_stt_transcriptions_streamed_deltas_keep_ndjson_wire(

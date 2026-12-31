@@ -325,6 +325,27 @@ def _default_stt_max_tokens(signature: inspect.Signature) -> int:
     return _STT_MIN_DEFAULT_MAX_TOKENS
 
 
+class _BufferedTranscription:
+    """Collect streamed text and the metadata covering the whole transcript."""
+
+    def __init__(self):
+        self.deltas: list[str] = []
+        self.metadata: dict[str, Any] = {}
+
+    def add(self, record: dict) -> None:
+        self.deltas.append(record.get("text") or "")
+        # Keep the first start and the latest known values. Untimed deltas
+        # and empty final events must not erase previously reported metadata.
+        if self.metadata.get("start") is None and "start" in record:
+            self.metadata["start"] = record["start"]
+        for key in ("end", "language", "is_final"):
+            if key in record and (record[key] is not None or key not in self.metadata):
+                self.metadata[key] = record[key]
+
+    def result(self) -> dict:
+        return {"text": "".join(self.deltas), **self.metadata}
+
+
 class STTExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
         payload: TranscriptionTaskPayload = request.payload
@@ -1156,9 +1177,8 @@ async def stt_transcriptions(
 
     * ``text`` -- ``text/plain`` body with the final transcript only.
     * ``json`` -- ``application/json`` body shaped ``{"text": "..."}``.
-    * ``verbose_json`` -- ``application/json`` body with the full payload
-      from the underlying model (``text``, ``segments``, ``language``,
-      ...), passed through unchanged.
+    * ``verbose_json`` -- the full batch payload, or the joined transcript
+      and available timing, language, and final status for a stream.
 
     See https://platform.openai.com/docs/api-reference/audio/createTranscription
     """
@@ -1201,7 +1221,7 @@ async def stt_transcriptions(
 
     if response_format in ("text", "json", "verbose_json"):
         full: Optional[dict] = None
-        accumulated = ""
+        buffered = _BufferedTranscription()
         try:
             while True:
                 chunk = await _next_inference_chunk(handle)
@@ -1223,18 +1243,17 @@ async def stt_transcriptions(
                     if chunk.final and isinstance(obj, dict):
                         full = obj
                     elif isinstance(obj, dict) and "text" in obj:
-                        accumulated += obj.get("text") or ""
+                        buffered.add(obj)
         finally:
             handle.cancel()
 
         if full is None:
-            full = {"text": accumulated}
+            full = buffered.result()
 
         if response_format == "text":
             return PlainTextResponse((full.get("text") or "").strip())
         if response_format == "json":
             return JSONResponse({"text": (full.get("text") or "").strip()})
-        # verbose_json: full payload (text, segments, language, ...) as-is
         return JSONResponse(full)
 
     return StreamingResponse(
